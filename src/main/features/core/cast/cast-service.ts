@@ -59,12 +59,7 @@ export interface CastState {
 }
 
 export type CastStatus =
-    | 'blocked'
-    | 'connected'
-    | 'connecting'
-    | 'disconnected'
-    | 'no-devices'
-    | 'unavailable';
+    'blocked' | 'connected' | 'connecting' | 'disconnected' | 'no-devices' | 'unavailable';
 
 interface DiscoveredDevice {
     host: string;

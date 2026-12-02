@@ -1063,26 +1063,24 @@ const AlbumArtistMetadataSimilarArtists = ({
             return [];
         }
 
-        return relatedArtists.map(
-            (relatedArtist: RelatedArtist): AlbumArtist => ({
-                _itemType: LibraryItem.ALBUM_ARTIST,
-                _serverId: serverId || '',
-                albumCount: null,
-                biography: null,
-                duration: null,
-                genres: [],
-                id: relatedArtist.id,
-                imageId: relatedArtist.imageId,
-                imageUrl: relatedArtist.imageUrl,
-                lastPlayedAt: null,
-                mbz: null,
-                name: relatedArtist.name,
-                playCount: null,
-                similarArtists: null,
-                songCount: null,
-                userFavorite: relatedArtist.userFavorite,
-            }),
-        );
+        return relatedArtists.map((relatedArtist: RelatedArtist): AlbumArtist => ({
+            _itemType: LibraryItem.ALBUM_ARTIST,
+            _serverId: serverId || '',
+            albumCount: null,
+            biography: null,
+            duration: null,
+            genres: [],
+            id: relatedArtist.id,
+            imageId: relatedArtist.imageId,
+            imageUrl: relatedArtist.imageUrl,
+            lastPlayedAt: null,
+            mbz: null,
+            name: relatedArtist.name,
+            playCount: null,
+            similarArtists: null,
+            songCount: null,
+            userFavorite: relatedArtist.userFavorite,
+        }));
     }, [relatedArtists, serverId]);
 
     const carouselTitle = useMemo(

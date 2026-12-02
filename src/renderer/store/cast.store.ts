@@ -15,12 +15,7 @@ export interface DesktopCastState {
 }
 
 export type DesktopCastStatus =
-    | 'blocked'
-    | 'connected'
-    | 'connecting'
-    | 'disconnected'
-    | 'no-devices'
-    | 'unavailable';
+    'blocked' | 'connected' | 'connecting' | 'disconnected' | 'no-devices' | 'unavailable';
 
 const initialCastState: DesktopCastState = {
     deviceName: null,

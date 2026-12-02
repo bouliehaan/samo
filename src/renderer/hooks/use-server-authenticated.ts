@@ -94,175 +94,197 @@ export const useServerAuthenticated = () => {
     }, [navigate]);
 
     const authenticateServer = useCallback(
-        async (serverWithAuth: NonNullable<ReturnType<typeof getServerById>>, retryAttempt = 0) => {
-            try {
-                setReady(AuthState.LOADING);
-
-                // Use userId if available, otherwise fall back to username.
-                const userId = serverWithAuth.userId || serverWithAuth.username;
-
-                if (!userId) {
-                    throw new Error('No user ID or username available');
-                }
-
-                // First, try getUserInfo to check if current credentials are still valid
-                logFn.info(logMsg[LogCategory.SYSTEM].authenticatingServer, {
-                    category: LogCategory.SYSTEM,
-                    meta: {
-                        method: 'getUserInfo',
-                        serverId: serverWithAuth.id,
-                        serverName: serverWithAuth.name,
-                        serverType: serverWithAuth.type,
-                    },
-                });
-
+        (serverWithAuth: NonNullable<ReturnType<typeof getServerById>>) => {
+            // Retries recurse through this inner function rather than the hook's own value
+            const attempt = async (retryAttempt: number): Promise<void> => {
                 try {
-                    const userInfo = await api.controller.getUserInfo({
-                        apiClientProps: {
-                            serverId: serverWithAuth.id,
-                        },
-                        query: {
-                            id: userId,
-                            username: serverWithAuth.username,
-                        },
-                    });
+                    setReady(AuthState.LOADING);
 
-                    if (!userInfo) {
-                        throw new Error('Failed to get user info');
+                    // Use userId if available, otherwise fall back to username.
+                    const userId = serverWithAuth.userId || serverWithAuth.username;
+
+                    if (!userId) {
+                        throw new Error('No user ID or username available');
                     }
 
-                    // Update server with user info (in case isAdmin changed)
-                    updateServer(serverWithAuth.id, {
-                        isAdmin: userInfo.isAdmin,
-                    });
-
-                    prefetchSamoStreamToken(serverWithAuth);
-
-                    logFn.info(logMsg[LogCategory.SYSTEM].serverAuthenticationSuccess, {
+                    // First, try getUserInfo to check if current credentials are still valid
+                    logFn.info(logMsg[LogCategory.SYSTEM].authenticatingServer, {
                         category: LogCategory.SYSTEM,
                         meta: {
-                            isAdmin: userInfo.isAdmin,
                             method: 'getUserInfo',
                             serverId: serverWithAuth.id,
                             serverName: serverWithAuth.name,
                             serverType: serverWithAuth.type,
-                            userId: userInfo.id,
                         },
                     });
 
-                    setReady(AuthState.VALID);
-                    return;
-                } catch (getUserInfoError: any) {
-                    // Is this a dead session (recover by re-authenticating) or an
-                    // unreachable server (must keep the session)? `isAuthFailure`
-                    // reads a structured status first and falls back to parsing a
-                    // trailing "(401)" out of the message — which is all that
-                    // survives from call sites that still throw bare Errors across
-                    // IPC. This check used to only match the words "forbidden"/
-                    // "unauthorized", so a real 401 from the IPC path never matched
-                    // and the saved-password re-auth below was unreachable.
-                    const isForbiddenError = isAuthFailure(getUserInfoError);
-
-                    // Only reauthenticate if it's a forbidden error AND password is saved
-                    if (isForbiddenError && serverWithAuth.savePassword && localSettings) {
-                        const password = await localSettings.passwordGet(serverWithAuth.id);
-
-                        if (password) {
-                            logFn.info(logMsg[LogCategory.SYSTEM].authenticatingServer, {
-                                category: LogCategory.SYSTEM,
-                                meta: {
-                                    method: 'authenticate',
-                                    reason: 'getUserInfo failed with forbidden error',
-                                    serverId: serverWithAuth.id,
-                                    serverName: serverWithAuth.name,
-                                    serverType: serverWithAuth.type,
-                                    url: serverWithAuth.url,
-                                },
-                            });
-
-                            // Authenticate using the API controller
-                            const authData = await api.controller.authenticate(serverWithAuth.url, {
-                                legacy: false,
-                                password,
+                    try {
+                        const userInfo = await api.controller.getUserInfo({
+                            apiClientProps: {
+                                serverId: serverWithAuth.id,
+                            },
+                            query: {
+                                id: userId,
                                 username: serverWithAuth.username,
-                            });
+                            },
+                        });
 
-                            if (!authData) {
-                                throw new Error('Authentication failed: No data returned');
-                            }
+                        if (!userInfo) {
+                            throw new Error('Failed to get user info');
+                        }
 
-                            // Update server with new credentials
-                            const updatedServer = {
-                                credential: authData.credential,
-                                isAdmin: authData.isAdmin,
-                                userId: authData.userId,
-                                username: authData.username,
-                            };
+                        // Update server with user info (in case isAdmin changed)
+                        updateServer(serverWithAuth.id, {
+                            isAdmin: userInfo.isAdmin,
+                        });
 
-                            updateServer(serverWithAuth.id, updatedServer);
+                        prefetchSamoStreamToken(serverWithAuth);
 
-                            prefetchSamoStreamToken({
-                                ...serverWithAuth,
-                                ...updatedServer,
-                            });
+                        logFn.info(logMsg[LogCategory.SYSTEM].serverAuthenticationSuccess, {
+                            category: LogCategory.SYSTEM,
+                            meta: {
+                                isAdmin: userInfo.isAdmin,
+                                method: 'getUserInfo',
+                                serverId: serverWithAuth.id,
+                                serverName: serverWithAuth.name,
+                                serverType: serverWithAuth.type,
+                                userId: userInfo.id,
+                            },
+                        });
 
-                            logFn.info(logMsg[LogCategory.SYSTEM].serverAuthenticationSuccess, {
-                                category: LogCategory.SYSTEM,
-                                meta: {
+                        setReady(AuthState.VALID);
+                        return;
+                    } catch (getUserInfoError: any) {
+                        // Is this a dead session (recover by re-authenticating) or an
+                        // unreachable server (must keep the session)? `isAuthFailure`
+                        // reads a structured status first and falls back to parsing a
+                        // trailing "(401)" out of the message — which is all that
+                        // survives from call sites that still throw bare Errors across
+                        // IPC. This check used to only match the words "forbidden"/
+                        // "unauthorized", so a real 401 from the IPC path never matched
+                        // and the saved-password re-auth below was unreachable.
+                        const isForbiddenError = isAuthFailure(getUserInfoError);
+
+                        // Only reauthenticate if it's a forbidden error AND password is saved
+                        if (isForbiddenError && serverWithAuth.savePassword && localSettings) {
+                            const password = await localSettings.passwordGet(serverWithAuth.id);
+
+                            if (password) {
+                                logFn.info(logMsg[LogCategory.SYSTEM].authenticatingServer, {
+                                    category: LogCategory.SYSTEM,
+                                    meta: {
+                                        method: 'authenticate',
+                                        reason: 'getUserInfo failed with forbidden error',
+                                        serverId: serverWithAuth.id,
+                                        serverName: serverWithAuth.name,
+                                        serverType: serverWithAuth.type,
+                                        url: serverWithAuth.url,
+                                    },
+                                });
+
+                                // Authenticate using the API controller
+                                const authData = await api.controller.authenticate(
+                                    serverWithAuth.url,
+                                    {
+                                        legacy: false,
+                                        password,
+                                        username: serverWithAuth.username,
+                                    },
+                                );
+
+                                if (!authData) {
+                                    throw new Error('Authentication failed: No data returned');
+                                }
+
+                                // Update server with new credentials
+                                const updatedServer = {
+                                    credential: authData.credential,
                                     isAdmin: authData.isAdmin,
-                                    method: 'authenticate',
-                                    serverId: serverWithAuth.id,
-                                    serverName: serverWithAuth.name,
-                                    serverType: serverWithAuth.type,
                                     userId: authData.userId,
                                     username: authData.username,
-                                },
-                            });
+                                };
 
-                            setReady(AuthState.VALID);
-                            return;
+                                updateServer(serverWithAuth.id, updatedServer);
+
+                                prefetchSamoStreamToken({
+                                    ...serverWithAuth,
+                                    ...updatedServer,
+                                });
+
+                                logFn.info(logMsg[LogCategory.SYSTEM].serverAuthenticationSuccess, {
+                                    category: LogCategory.SYSTEM,
+                                    meta: {
+                                        isAdmin: authData.isAdmin,
+                                        method: 'authenticate',
+                                        serverId: serverWithAuth.id,
+                                        serverName: serverWithAuth.name,
+                                        serverType: serverWithAuth.type,
+                                        userId: authData.userId,
+                                        username: authData.username,
+                                    },
+                                });
+
+                                setReady(AuthState.VALID);
+                                return;
+                            }
                         }
+
+                        // If not a forbidden error, or no password saved, rethrow the error
+                        throw getUserInfoError;
+                    }
+                } catch (error) {
+                    const errorMessage = (error as Error).message || 'Authentication failed';
+                    const isNetwork = isNetworkError(error);
+
+                    // If it's a network error and we haven't exhausted retries, retry
+                    if (isNetwork && retryAttempt < MAX_NETWORK_RETRIES) {
+                        const nextRetry = retryAttempt + 1;
+
+                        logFn.warn(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
+                            category: LogCategory.SYSTEM,
+                            meta: {
+                                action: 'network_error_retry',
+                                attempt: nextRetry,
+                                error: errorMessage,
+                                maxRetries: MAX_NETWORK_RETRIES,
+                                retryDelayMs: NETWORK_RETRY_DELAY_MS,
+                                serverId: serverWithAuth.id,
+                                serverName: serverWithAuth.name,
+                                serverType: serverWithAuth.type,
+                            },
+                        });
+
+                        // Wait before retrying
+                        await new Promise((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAY_MS));
+
+                        // Retry authentication
+                        return attempt(nextRetry);
                     }
 
-                    // If not a forbidden error, or no password saved, rethrow the error
-                    throw getUserInfoError;
-                }
-            } catch (error) {
-                const errorMessage = (error as Error).message || 'Authentication failed';
-                const isNetwork = isNetworkError(error);
+                    // If network error and retries exhausted, redirect to no-network page
+                    if (isNetwork && retryAttempt >= MAX_NETWORK_RETRIES) {
+                        logFn.error(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
+                            category: LogCategory.SYSTEM,
+                            meta: {
+                                action: 'network_error_max_retries_exceeded',
+                                attempts: retryAttempt + 1,
+                                error: errorMessage,
+                                serverId: serverWithAuth.id,
+                                serverName: serverWithAuth.name,
+                                serverType: serverWithAuth.type,
+                            },
+                        });
 
-                // If it's a network error and we haven't exhausted retries, retry
-                if (isNetwork && retryAttempt < MAX_NETWORK_RETRIES) {
-                    const nextRetry = retryAttempt + 1;
+                        // Don't clear credentials on network failure - preserve them for when network returns
+                        setReady(AuthState.INVALID);
+                        navigateRef.current(AppRoute.NO_NETWORK, { replace: true });
+                        return;
+                    }
 
-                    logFn.warn(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
-                        category: LogCategory.SYSTEM,
-                        meta: {
-                            action: 'network_error_retry',
-                            attempt: nextRetry,
-                            error: errorMessage,
-                            maxRetries: MAX_NETWORK_RETRIES,
-                            retryDelayMs: NETWORK_RETRY_DELAY_MS,
-                            serverId: serverWithAuth.id,
-                            serverName: serverWithAuth.name,
-                            serverType: serverWithAuth.type,
-                        },
-                    });
-
-                    // Wait before retrying
-                    await new Promise((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAY_MS));
-
-                    // Retry authentication
-                    return authenticateServer(serverWithAuth, nextRetry);
-                }
-
-                // If network error and retries exhausted, redirect to no-network page
-                if (isNetwork && retryAttempt >= MAX_NETWORK_RETRIES) {
+                    // For non-network errors, handle normally
                     logFn.error(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
                         category: LogCategory.SYSTEM,
                         meta: {
-                            action: 'network_error_max_retries_exceeded',
-                            attempts: retryAttempt + 1,
                             error: errorMessage,
                             serverId: serverWithAuth.id,
                             serverName: serverWithAuth.name,
@@ -270,51 +292,37 @@ export const useServerAuthenticated = () => {
                         },
                     });
 
-                    // Don't clear credentials on network failure - preserve them for when network returns
+                    // For samo, keep the saved server usable even if validation fails transiently.
+                    if (serverWithAuth.type === ServerType.SAMO && serverWithAuth.credential) {
+                        logFn.warn(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
+                            category: LogCategory.SYSTEM,
+                            meta: {
+                                action: 'samo_validation_fallback',
+                                error: errorMessage,
+                                serverId: serverWithAuth.id,
+                                serverName: serverWithAuth.name,
+                                serverType: serverWithAuth.type,
+                            },
+                        });
+                        setReady(AuthState.VALID);
+                        return;
+                    }
+
+                    // Clear server credentials and saved password on failure
+                    if (serverWithAuth.savePassword && localSettings) {
+                        localSettings.passwordRemove(serverWithAuth.id);
+                    }
+
+                    toast.error({
+                        message: errorMessage,
+                    });
+
+                    clearActiveServer(serverWithAuth.id);
                     setReady(AuthState.INVALID);
-                    navigateRef.current(AppRoute.NO_NETWORK, { replace: true });
-                    return;
                 }
+            };
 
-                // For non-network errors, handle normally
-                logFn.error(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
-                    category: LogCategory.SYSTEM,
-                    meta: {
-                        error: errorMessage,
-                        serverId: serverWithAuth.id,
-                        serverName: serverWithAuth.name,
-                        serverType: serverWithAuth.type,
-                    },
-                });
-
-                // For samo, keep the saved server usable even if validation fails transiently.
-                if (serverWithAuth.type === ServerType.SAMO && serverWithAuth.credential) {
-                    logFn.warn(logMsg[LogCategory.SYSTEM].serverAuthenticationFailed, {
-                        category: LogCategory.SYSTEM,
-                        meta: {
-                            action: 'samo_validation_fallback',
-                            error: errorMessage,
-                            serverId: serverWithAuth.id,
-                            serverName: serverWithAuth.name,
-                            serverType: serverWithAuth.type,
-                        },
-                    });
-                    setReady(AuthState.VALID);
-                    return;
-                }
-
-                // Clear server credentials and saved password on failure
-                if (serverWithAuth.savePassword && localSettings) {
-                    localSettings.passwordRemove(serverWithAuth.id);
-                }
-
-                toast.error({
-                    message: errorMessage,
-                });
-
-                clearActiveServer(serverWithAuth.id);
-                setReady(AuthState.INVALID);
-            }
+            return attempt(0);
         },
         [updateServer, clearActiveServer],
     );

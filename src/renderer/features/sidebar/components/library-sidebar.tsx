@@ -62,14 +62,7 @@ const SIDEBAR_RENDER_LIMIT = 200;
 const SIDEBAR_TYPE_VIEW_LIMIT = 1000;
 
 type LibraryFilter =
-    | 'albums'
-    | 'all'
-    | 'artists'
-    | 'audiobooks'
-    | 'playlists'
-    | 'podcasts'
-    | 'radio'
-    | 'songs';
+    'albums' | 'all' | 'artists' | 'audiobooks' | 'playlists' | 'podcasts' | 'radio' | 'songs';
 
 type LibrarySidebarItem = {
     artwork: RecentItem['artwork'];

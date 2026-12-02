@@ -14,13 +14,7 @@ import { identityPersistMigrate, PERSIST_VERSION_INITIAL } from '/@/renderer/sto
  * else untouched. It mirrors the non-destructive "Remove from recents" action.
  */
 export type HiddenHomeItemType =
-    | 'album'
-    | 'artist'
-    | 'audiobook'
-    | 'playlist'
-    | 'podcast'
-    | 'radio'
-    | 'song';
+    'album' | 'artist' | 'audiobook' | 'playlist' | 'podcast' | 'radio' | 'song';
 
 export const hiddenHomeItemKey = ({
     id,

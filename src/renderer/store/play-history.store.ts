@@ -98,13 +98,7 @@ export type RecentItemInput = Omit<RecentItem, 'key' | 'selectedAt'> & {
 };
 
 export type RecentItemType =
-    | 'album'
-    | 'artist'
-    | 'audiobook'
-    | 'playlist'
-    | 'podcast'
-    | 'radio'
-    | 'song';
+    'album' | 'artist' | 'audiobook' | 'playlist' | 'podcast' | 'radio' | 'song';
 
 export const playHistoryKey = ({ itemId, serverId, type }: PlayHistoryRef) =>
     `${type}:${serverId}:${itemId}`;

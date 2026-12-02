@@ -7,11 +7,7 @@ export interface ClientAuth {
 }
 
 export type ClientEvent =
-    | ClientAuth
-    | ClientFavorite
-    | ClientPosition
-    | ClientSimpleEvent
-    | ClientVolume;
+    ClientAuth | ClientFavorite | ClientPosition | ClientSimpleEvent | ClientVolume;
 
 export interface ClientFavorite {
     event: 'favorite';
