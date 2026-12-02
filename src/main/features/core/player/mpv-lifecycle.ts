@@ -351,8 +351,15 @@ export const createMpv = async (data: {
     properties?: Record<string, MpvPropertyValue>;
 }): Promise<MpvAPI> => {
     const { binaryPath, extraParameters, properties } = data;
+    // A blank line in the extra parameters setting would reach mpv as an empty argument
+    const normalizedExtraParameters = (extraParameters ?? [])
+        .map((param) => param.trim())
+        .filter((param) => param.length > 0);
 
-    const params = uniq([...DEFAULT_MPV_PARAMETERS(extraParameters), ...(extraParameters || [])]);
+    const params = uniq([
+        ...DEFAULT_MPV_PARAMETERS(normalizedExtraParameters),
+        ...normalizedExtraParameters,
+    ]);
     const binary = resolveMpvBinaryPath(binaryPath, (entry) =>
         mpvLog({ action: entry.action, type: entry.type }),
     );
