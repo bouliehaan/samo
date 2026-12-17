@@ -27,4 +27,4 @@ patchedDependencies:
   react-native-image-colors@2.6.0: patches/react-native-image-colors@2.6.0.patch
   react-native-linear-gradient@2.8.3: patches/react-native-linear-gradient@2.8.3.patch
   expo-blur@57.0.2: patches/expo-blur@57.0.2.patch
-  react-native-reanimated@4.5.0: patches/react-native-reanimated@4.5.0.patch
+  react-native-reanimated@4.5.5: patches/react-native-reanimated@4.5.5.patch
