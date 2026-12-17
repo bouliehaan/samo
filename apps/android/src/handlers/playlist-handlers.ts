@@ -15,7 +15,6 @@ import {
 } from '@samo/core/mobile';
 import { Alert } from 'react-native';
 
-import { topUpDownloadedPlaylists } from '../services/downloaded-playlist-topup';
 import { triggerCatalogSyncNow } from '../services/headless-catalog-sync';
 import { forgetMediaDetail } from '../services/media-detail-freshness';
 import {
@@ -512,14 +511,8 @@ export const handleAddToPlaylistFromRoot = async (playlist: MobileHomeItem): Pro
                 source: playlist.source,
                 type: MobileMediaDetailType.PLAYLIST,
             });
+            // Also what downloads the track, if this playlist is held offline.
             void triggerCatalogSyncNow();
-            // If this playlist is held offline, the track just added belongs
-            // offline too — a download taken before the add would otherwise
-            // stay a snapshot of the older playlist forever.
-            void topUpDownloadedPlaylists({
-                playlistId: playlist.id,
-                sourceId: playlist.source?.id,
-            });
         } catch (error) {
             setPlaylistMenuRootState({
                 message: error instanceof Error ? error.message : 'Failed to add to playlist',
@@ -571,10 +564,6 @@ export const handleAddToPlaylistFromRoot = async (playlist: MobileHomeItem): Pro
         // unchanged by adding tracks to an existing playlist; the track list
         // reconciles for the next time the playlist detail opens.
         void triggerCatalogSyncNow();
-        void topUpDownloadedPlaylists({
-            playlistId: playlist.id,
-            sourceId: playlist.source?.id,
-        });
         setPlaylistMenuRootState({
             message: `Added ${songIds.length} songs to ${playlist.title}`,
             status: 'success',

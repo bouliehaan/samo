@@ -3,12 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { type DownloadEntry, type DownloadStatus } from '../services/download-manager';
 
 import {
-    buildSafFileKeySet,
-    decideEntry,
+    type CardFile,
+    findSpareCopies,
+    holdAgainstCard,
     isResurrectableSidecarEntry,
     isSidecarRecoverable,
-    safUriMatches,
-    sameRegistryById,
+    REGISTRY_SIDECAR_FILENAME,
 } from './download-reconcile';
 
 const entry = (
@@ -26,40 +26,6 @@ const entry = (
     title: over.title ?? 'Track',
     trackId: over.trackId ?? over.id,
     ...over,
-});
-
-describe('sameRegistryById', () => {
-    it('is order-insensitive on ids', () => {
-        const a = [entry({ id: 'a' }), entry({ id: 'b' })];
-        const b = [entry({ id: 'b' }), entry({ id: 'a' })];
-        expect(sameRegistryById(a, b)).toBe(true);
-    });
-
-    it('detects added / removed ids', () => {
-        expect(sameRegistryById([entry({ id: 'a' })], [])).toBe(false);
-        expect(
-            sameRegistryById([entry({ id: 'a' })], [entry({ id: 'z' })]),
-        ).toBe(false);
-    });
-});
-
-describe('safUriMatches', () => {
-    it('matches by full uri, decoded form, and trailing document id', () => {
-        const keys = buildSafFileKeySet([
-            'content://com.android.externalstorage/tree/ABCD/document/ABCD%3AMusic%2Ftrack.audio',
-        ]);
-        // exact
-        expect(
-            safUriMatches(
-                keys,
-                'content://com.android.externalstorage/tree/ABCD/document/ABCD%3AMusic%2Ftrack.audio',
-            ),
-        ).toBe(true);
-        // same document id, differently expressed by the entry
-        expect(safUriMatches(keys, 'ABCD:Music/track.audio')).toBe(true);
-        // unrelated file
-        expect(safUriMatches(keys, 'ABCD:Music/other.audio')).toBe(false);
-    });
 });
 
 // A SAF document URI as Android hands them back for a file in the chosen tree —
@@ -105,72 +71,113 @@ describe('sidecar eligibility', () => {
     });
 });
 
-describe('decideEntry', () => {
-    const presentTree = buildSafFileKeySet([treeDoc('here')]);
+const tree = 'content://com.android.externalstorage.documents/tree/ABCD-1234%3Asamo';
+const at = (name: string) => `${tree}/document/ABCD-1234%3Asamo%2F${encodeURIComponent(name)}`;
+const file = (name: string, size = 100): CardFile => ({ name, size, uri: at(name) });
+const song = (over: Partial<DownloadEntry> = {}) =>
+    entry({ id: 'row', totalBytes: 100, trackId: 'a', localUri: at('a.audio'), ...over });
 
-    it('always keeps rows that have no file yet', () => {
-        for (const status of [
-            'queued',
-            'downloading',
-            'failed',
-            'canceled',
-        ] as DownloadStatus[]) {
-            expect(
-                decideEntry(entry({ id: status, status }), new Set()).kind,
-            ).toBe('keep');
+describe('holdAgainstCard', () => {
+    const ourList = file(REGISTRY_SIDECAR_FILENAME, 2);
+    const hold = (rows: DownloadEntry[], files: CardFile[]) =>
+        holdAgainstCard(rows, tree, [...files, ourList]);
+    const nothing = { missingIds: [], moved: {} };
+
+    it('misses a download only when no copy of its song is there', () => {
+        expect(hold([song()], [file('a.audio')])).toEqual(nothing);
+        expect(hold([song()], [file('b.audio')])).toEqual({ missingIds: ['row'], moved: {} });
+    });
+
+    // Seen on a phone: "a.audio (4)" was never listed, so every start
+    // dropped the song and fetched it again, to be written as "a.audio (5)".
+    it('knows the file of a name that was taken', () => {
+        const row = song({ localUri: at('a.audio (4)') });
+        expect(hold([row], [file('a.audio (4)')])).toEqual(nothing);
+    });
+
+    it('settles every row of a song on its plain file', () => {
+        const rows = [
+            song({ id: 'one', localUri: at('a.audio (10)') }),
+            song({ id: 'two', localUri: at('a.audio (2)') }),
+        ];
+        const files = [file('a.audio (10)'), file('a.audio (2)'), file('a.audio')];
+        expect(hold(rows, files).moved).toEqual({ one: at('a.audio'), two: at('a.audio') });
+        expect(hold(rows, files.slice(0, 2)).moved).toEqual({ one: at('a.audio (2)') });
+    });
+
+    it('takes an empty or cut file for no file', () => {
+        expect(hold([song()], [file('a.audio', 0)]).missingIds).toEqual(['row']);
+        expect(hold([song()], [file('a.audio', 60)]).missingIds).toEqual(['row']);
+        expect(hold([song()], [file('a.audio', 0), file('a.audio (1)')])).toEqual({
+            missingIds: [],
+            moved: { row: at('a.audio (1)') },
+        });
+        // The card will not say how long it is.
+        expect(hold([song()], [file('a.audio', -1)])).toEqual(nothing);
+    });
+
+    it('uses the copy on the card for a song still on the phone', () => {
+        const row = song({ localUri: 'file:///data/a.audio' });
+        expect(hold([row], [file('a.audio')]).moved).toEqual({ row: at('a.audio') });
+        expect(hold([row], [])).toEqual(nothing);
+    });
+
+    it('matches however the address is encoded', () => {
+        expect(hold([song({ localUri: decodeURIComponent(at('a.audio')) })], [file('a.audio')])).toEqual(
+            nothing,
+        );
+    });
+
+    it('lets go of nothing when the folder may not have been read', () => {
+        expect(holdAgainstCard([song()], tree, [])).toEqual(nothing);
+        expect(holdAgainstCard([song()], tree, [file('b.audio')])).toEqual(nothing);
+        // Good copies are still good news.
+        const row = song({ localUri: at('a.audio (4)') });
+        expect(holdAgainstCard([row], tree, [file('a.audio')]).moved).toEqual({
+            row: at('a.audio'),
+        });
+    });
+
+    it('gives a waiting download the song that is on the card already', () => {
+        for (const status of ['queued', 'failed'] as const) {
+            const row = song({ localUri: undefined, status });
+            expect(hold([row], [file('a.audio')]).moved).toEqual({ row: at('a.audio') });
+            expect(hold([row], [file('a.audio', 0), file('a.audio (2)')]).moved).toEqual({
+                row: at('a.audio (2)'),
+            });
+            // Cut short, or nothing to measure it by.
+            expect(hold([row], [file('a.audio', 60)])).toEqual(nothing);
+            expect(hold([{ ...row, totalBytes: undefined }], [file('a.audio')])).toEqual(nothing);
+        }
+        for (const status of ['downloading', 'canceled'] as const) {
+            expect(hold([song({ localUri: undefined, status })], [file('a.audio')])).toEqual(
+                nothing,
+            );
         }
     });
 
-    it('prunes a completed row with no localUri', () => {
-        expect(decideEntry(entry({ id: 'x' }), presentTree).kind).toBe('prune');
+    it('leaves alone what was never in this folder, and what is not finished', () => {
+        const elsewhere = 'content://com.android.externalstorage.documents/tree/0000-0000%3Aold';
+        expect(hold([song({ localUri: `${elsewhere}/document/x.audio` })], [])).toEqual(nothing);
+        expect(hold([song({ localUri: undefined, status: 'queued' })], [])).toEqual(nothing);
+    });
+});
+
+describe('findSpareCopies', () => {
+    const names = (rows: DownloadEntry[], files: CardFile[]) =>
+        findSpareCopies(rows, files).map((spare) => spare.name);
+
+    it('spares every file but the one in use', () => {
+        const files = [file('a.audio'), file('a.audio (1)'), file('a.audio (2)', 0)];
+        expect(names([song()], files)).toEqual(['a.audio (1)', 'a.audio (2)']);
     });
 
-    it('keeps a content:// row whose file is in the tree', () => {
-        expect(
-            decideEntry(
-                entry({ id: 'x', localUri: treeDoc('here') }),
-                presentTree,
-            ).kind,
-        ).toBe('keep');
+    it('keeps them all while the one in use is damaged or gone', () => {
+        expect(names([song()], [file('a.audio', 0), file('a.audio (1)')])).toEqual([]);
+        expect(names([song()], [file('a.audio (1)')])).toEqual([]);
     });
 
-    it('prunes a content:// row whose file is gone from the tree', () => {
-        expect(
-            decideEntry(
-                entry({ id: 'x', localUri: treeDoc('here') }),
-                buildSafFileKeySet([]),
-            ).kind,
-        ).toBe('prune');
-    });
-
-    it('keeps content:// rows when the tree could not be listed (no false prune)', () => {
-        expect(
-            decideEntry(
-                entry({ id: 'x', localUri: 'content://whatever/doc/1.audio' }),
-                null,
-            ).kind,
-        ).toBe('keep');
-    });
-
-    it('defers file:// rows to an on-disk stat', () => {
-        const decision = decideEntry(
-            entry({ id: 'x', localUri: 'file:///data/x.audio' }),
-            presentTree,
-        );
-        expect(decision).toEqual({ kind: 'stat-file', uri: 'file:///data/x.audio' });
-    });
-
-    // The exact bug: a batch of completed downloads on the SD card whose files
-    // were deleted (empty tree listing) must all prune, while a still-queued
-    // sibling survives. Before the fix these phantoms came back on every mount.
-    it('prunes a whole batch of deleted SD-card downloads but spares pending ones', () => {
-        const emptyTree = buildSafFileKeySet([]);
-        const phantoms = Array.from({ length: 6 }, (_, i) =>
-            entry({ id: `jd-${i}`, localUri: treeDoc(`JohnnyDollar_ep${i}`) }),
-        );
-        const pending = entry({ id: 'pending', status: 'queued' as DownloadStatus });
-        const decisions = [...phantoms, pending].map((e) => decideEntry(e, emptyTree));
-        expect(decisions.slice(0, 6).every((d) => d.kind === 'prune')).toBe(true);
-        expect(decisions[6]!.kind).toBe('keep');
+    it('does not judge songs that are not downloads', () => {
+        expect(names([song()], [file('a.audio'), file('b.audio'), file('b.audio (1)')])).toEqual([]);
     });
 });

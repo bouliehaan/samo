@@ -5,6 +5,8 @@ import {
     type ServerAuthenticationResult,
 } from '@samo/core/server';
 
+import { getEndpointProfile } from './server-endpoints';
+
 /**
  * Phase 5 PROPER: the catalog sync runs entirely in Kotlin under WorkManager —
  * no React headless context, no JS context boot from a backgrounded process.
@@ -31,6 +33,8 @@ interface SamoAuthMirrorBridge {
             credential: string;
             connectionKey?: string;
             ndCredential?: string;
+            serverId?: string;
+            addresses?: string[];
         }>,
     ): Promise<void>;
     clear(): Promise<void>;
@@ -137,19 +141,29 @@ export const syncCatalogAuthMirror = async (
 ): Promise<void> => {
     const bridge = getAuthMirrorBridge();
     if (!bridge) return;
-    const samo = connections
-        .filter((auth) => auth)
-        .map((auth) => ({
-            type: auth.type as string,
-            url: auth.url,
-            credential: auth.credential,
-            // The key the Kotlin sync files every mirrored row under. It has to
-            // travel with the connection: the worker cannot derive it from the
-            // address any more, because the address is now whichever of the
-            // server's endpoints we happen to be reaching it on.
-            connectionKey: getServerConnectionKey(auth),
-        }));
     try {
+        const samo = await Promise.all(
+            connections
+                .filter((auth) => auth)
+                .map(async (auth) => {
+                    const { localUrl, remoteUrl } = await getEndpointProfile(auth);
+                    return {
+                        type: auth.type as string,
+                        url: auth.url,
+                        credential: auth.credential,
+                        // The key the Kotlin sync files every mirrored row under. It has to
+                        // travel with the connection: the worker cannot derive it from the
+                        // address any more, because the address is now whichever of the
+                        // server's endpoints we happen to be reaching it on.
+                        connectionKey: getServerConnectionKey(auth),
+                        // Every address the server has, home first. Native moves between
+                        // them by itself when the phone changes networks; with the screen
+                        // off there is no JS to do it.
+                        addresses: [localUrl, remoteUrl].filter((url) => url !== undefined),
+                        serverId: auth.serverId,
+                    };
+                }),
+        );
         await bridge.save(samo);
     } catch {
         // mirror push is best-effort; the next save will retry. The worker

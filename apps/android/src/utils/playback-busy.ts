@@ -63,8 +63,10 @@ export interface PlaybackBusyStep {
     timeoutMs: number | null;
 }
 
+/** Waiting for a connection is work too: it goes on by itself, and the button
+ *  stops it. */
 const isWorkingStatus = (status: string): boolean =>
-    status === 'loading' || status === 'buffering';
+    status === 'loading' || status === 'buffering' || status === 'waiting_for_network';
 
 const settled = (shown: boolean): PlaybackBusyStep => ({
     state: INITIAL_PLAYBACK_BUSY_STATE,
@@ -116,6 +118,6 @@ export function stepPlaybackBusy(
         };
     }
 
-    // paused / idle / ended / error / waiting_for_network / stale_auth.
+    // paused / idle / ended / error / stale_auth.
     return settled(false);
 }

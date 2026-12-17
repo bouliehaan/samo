@@ -54,10 +54,18 @@ internal object SamoAuthMirror {
          * Null for a mirror written by an older build; see [key].
          */
         val connectionKey: String?,
+        /** Every address the server can be reached at, home first. [url] is the
+         *  one in use. See [SamoServerAddress]. */
+        val addresses: List<String> = emptyList(),
+        /** What the server calls itself, to recognise it by at another address. */
+        val serverId: String? = null,
     ) {
         /** The sourceId every mirror row is written under. Falls back to the
          *  address-derived form only for a mirror that predates the field —
          *  which is exactly what JS pins for those same connections. */
+        /** Where the server is reached now, and wherever else it can be. */
+        val everyAddress: List<String> get() = addresses + url
+
         val key: String get() = connectionKey?.takeIf { it.isNotBlank() }
             ?: "$type:${url.trimEnd('/')}"
     }
@@ -124,7 +132,11 @@ internal object SamoAuthMirror {
                 ?: return@mapNotNull null
             val nd = obj.optString("ndCredential").takeIf { it.isNotBlank() }
             val connectionKey = obj.optString("connectionKey").takeIf { it.isNotBlank() }
-            Connection(type, url, credential, nd, connectionKey)
+            val addresses = obj.optJSONArray("addresses")?.let { list ->
+                (0 until list.length()).map { list.optString(it) }.filter { it.isNotBlank() }
+            }.orEmpty()
+            val serverId = obj.optString("serverId").takeIf { it.isNotBlank() }
+            Connection(type, url, credential, nd, connectionKey, addresses, serverId)
         }.filter { it.type == "samo" }
         return Sessions.Known(connections)
     }
@@ -158,7 +170,44 @@ internal object SamoAuthMirror {
             if (item.hasKey("connectionKey") && !item.isNull("connectionKey")) {
                 item.getString("connectionKey")?.let { obj.put("connectionKey", it) }
             }
+            item.getOptionalString("serverId")?.let { obj.put("serverId", it) }
+            item.getArray("addresses")?.let { obj.put("addresses", JSONArray(it.toArrayList())) }
             array.put(obj)
+        }
+        synchronized(this) {
+            // The address is native's to choose once it has looked for one on this
+            // network. What JS holds can be from before the phone moved.
+            if (SamoServerAddress.isCurrent) {
+                val inUse = loadSamo(context).associate { it.key to it.url }
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    val url = inUse[obj.optString("connectionKey")] ?: continue
+                    val addresses = obj.optJSONArray("addresses") ?: continue
+                    if ((0 until addresses.length()).any { addresses.optString(it) == url }) obj.put("url", url)
+                }
+            }
+            val text = array.toString()
+            saveJson(context, text)
+            adopt(context, parse(text))
+        }
+    }
+
+    /** The server behind [connection] is reached at [url] from now on. */
+    internal fun moveTo(context: Context, connection: Connection, url: String) = synchronized(this) {
+        val held = loadSamo(context)
+        if (held.none { it.key == connection.key && url in it.addresses }) return@synchronized
+        val array = JSONArray()
+        for (current in held) {
+            array.put(
+                JSONObject()
+                    .put("type", current.type)
+                    .put("url", if (current.key == connection.key) url else current.url)
+                    .put("credential", current.credential)
+                    .putOpt("ndCredential", current.ndCredential)
+                    .putOpt("connectionKey", current.key)
+                    .putOpt("serverId", current.serverId)
+                    .put("addresses", JSONArray(current.addresses)),
+            )
         }
         val text = array.toString()
         saveJson(context, text)

@@ -17,6 +17,7 @@ import {
 } from '../state/network-state';
 import { androidLog } from '../utils/log';
 import { orderServerEndpointOptions } from './endpoint-order';
+import { syncCatalogAuthMirror } from './headless-catalog-sync';
 import { savePersistedServerAuths } from './persisted-server';
 import {
     ensureEndpointProfileForConnection,
@@ -103,6 +104,8 @@ const applyEndpoint = async (
 
 let probeInFlight: null | Promise<void> = null;
 let lastProbeAt = 0;
+/** The addresses native was last told about. It picks between them by itself. */
+let mirroredAddresses = '';
 let recoveryTimer: null | ReturnType<typeof setInterval> = null;
 
 const runSelection = async (): Promise<void> => {
@@ -128,6 +131,11 @@ const runSelection = async (): Promise<void> => {
     }
 
     const profile = await ensureEndpointProfileForConnection(authentication);
+    const addresses = [authentication.credential, profile.localUrl, profile.remoteUrl].join('|');
+    if (addresses !== mirroredAddresses) {
+        mirroredAddresses = addresses;
+        void syncCatalogAuthMirror([authentication]);
+    }
     const options = buildOptions(authentication, profile);
     const choice = await selectServerEndpoint(probeFetch, {
         expectedServerId: authentication.serverId,

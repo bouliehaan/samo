@@ -10,7 +10,7 @@ import {
     loadArtworkCacheLimitBytes,
     saveArtworkCacheLimitBytes,
 } from '../services/artwork-cache-settings';
-import { subscribeDownloads } from '../services/download-manager';
+import { subscribeDownloads, tendSdCardDownloads } from '../services/download-manager';
 import {
     buildDownloadedCollectionSnapshot,
     EMPTY_DOWNLOADED_COLLECTION_SNAPSHOT,
@@ -107,6 +107,8 @@ const setArtworkCacheLimit = (bytes: number) => {
 // These are the same effects that lived in the old useEffect([], []) hooks.
 // ---------------------------------------------------------------------------
 
+const SD_CARD_CHECK_DELAY_MS = 10_000;
+
 let _booted = false;
 
 const bootDownloadsStore = () => {
@@ -127,7 +129,10 @@ const bootDownloadsStore = () => {
 
     // Subscribe to native download-manager changes — the snapshot dedup
     // prevents dispatching when nothing meaningful changed.
-    subscribeDownloads((entries) => {
+    subscribeDownloads((entries, { progressOnly }) => {
+        // Byte counts can't change what is downloaded, and this walks and sorts
+        // the whole registry to find out.
+        if (progressOnly) return;
         const nextSnapshot = buildDownloadedCollectionSnapshot(entries);
         if (downloadedCollectionSnapshotCache.signature === nextSnapshot.signature) {
             return;
@@ -135,6 +140,9 @@ const bootDownloadsStore = () => {
         downloadedCollectionSnapshotCache = nextSnapshot;
         dispatchDownloads({ type: 'apply-snapshot', snapshot: nextSnapshot });
     });
+
+    // Once the app has drawn itself and settled.
+    setTimeout(() => void tendSdCardDownloads(), SD_CARD_CHECK_DELAY_MS);
 };
 
 // Boot eagerly when the module loads.

@@ -36,6 +36,7 @@ class SamoCatalogSyncWorker(
                         (if (it.errors.isNotEmpty()) " errors=${it.errors.joinToString("; ").take(300)}" else "")
                 }}",
             )
+            SamoDownloads.topUpPlaylists(applicationContext)
             Result.success()
         } catch (error: Throwable) {
             // Don't retry: the periodic firing is the retry surface, and

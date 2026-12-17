@@ -1,5 +1,4 @@
 import {
-    type MobileHomeItem,
     type MobileMediaDetail,
     MobileMediaDetailType,
 } from '@samo/core/mobile';
@@ -16,17 +15,26 @@ import { safeParseJson } from '../utils/json';
 import { DeviceEventEmitter, NativeModules } from 'react-native';
 
 import {
-    buildSafFileKeySet,
-    decideEntry,
+    type CardFile,
+    type CardIndex,
+    findCardFile,
+    findSpareCopies,
+    getCardFileName,
+    holdAgainstCard,
+    indexCardFiles,
     isResurrectableSidecarEntry,
     isSidecarRecoverable,
-    sameRegistryById,
+    REGISTRY_SIDECAR_FILENAME,
 } from '../utils/download-reconcile';
 
+import {
+    applyDownloadRegistryChange,
+    type DownloadRegistryChange,
+} from '../utils/download-registry-change';
 import { fsDeleteItem, fsGetItem, fsSetItem } from './fs-storage';
 import { androidLog } from '../utils/log';
 import {
-    isNativeSafCopyAvailable,
+    deleteSafDocuments,
     listSafDownloadAudioFiles,
     readSafTextDocument,
     streamCopyToSaf,
@@ -42,8 +50,6 @@ import {
 // sleep, and process death.
 
 const STORAGE_LOCATION_KEY = 'samo.android.downloads.storage-location.v1';
-const REGISTRY_SIDECAR_FILENAME = 'samo-download-registry.json';
-const SAF_COPY_MAX_BYTES = 200 * 1024 * 1024;
 
 export interface DownloadCollectionInfo {
     artworkImageId?: string;
@@ -96,16 +102,22 @@ export interface DownloadEntry {
 interface SamoDownloadsNative {
     cancel(id: string): Promise<void>;
     clearAll(): Promise<void>;
-    enqueue(entry: Partial<DownloadEntry>): Promise<DownloadEntry>;
+    /** Queues all of them at once; says how many are not on the phone yet. */
+    enqueue(entries: Partial<DownloadEntry>[]): Promise<number>;
     getDownloadsRootUri(): Promise<string>;
     list(): Promise<DownloadEntry[]>;
     localUriForTrack(trackId: string, sourceId: string): Promise<string | null>;
     patchLocalUri(id: string, localUri: string): Promise<void>;
     remove(id: string): Promise<void>;
-    replaceAll(entries: DownloadEntry[]): Promise<void>;
+    /** Fetches [missingIds] again; gives the rows in [moved], by id, the file they
+     *  are really in; files [recovered] under rows of their own. */
+    reconcile(
+        missingIds: string[],
+        moved: Record<string, string>,
+        recovered: DownloadEntry[],
+    ): Promise<void>;
     retry(id: string): Promise<void>;
     retryAllFailed(): Promise<void>;
-    setPlaybackActive(active: boolean): Promise<void>;
 }
 
 const native: SamoDownloadsNative | undefined =
@@ -125,68 +137,98 @@ const assertNative = (): SamoDownloadsNative => {
 // checks) don't have to bounce to native every call. The mirror is populated
 // by the changed-event listener and overwritten on every native push.
 let cachedRegistry: DownloadEntry[] | null = null;
-const listeners = new Set<(entries: DownloadEntry[]) => void>();
+
+/**
+ * `progressOnly` means nothing but byte counts moved since the last call, so a
+ * listener that only cares which tracks are downloaded can return early.
+ */
+export type DownloadsListener = (
+    entries: DownloadEntry[],
+    change: { progressOnly: boolean },
+) => void;
+
+const listeners = new Set<DownloadsListener>();
 let nativeSubscriptionInstalled = false;
-let downloadsPlaybackActive = false;
+
+const notifyListeners = (entries: DownloadEntry[], progressOnly: boolean) => {
+    for (const listener of listeners) {
+        try {
+            listener(entries, { progressOnly });
+        } catch {
+            // never let a UI listener kill the bridge
+        }
+    }
+};
+
+// Changes that arrive while a full read is on its way. The read may have been
+// taken before them, so they are applied again on top of it; re-applying one the
+// read already covers is harmless.
+let readsInFlight = 0;
+let changesDuringReads: DownloadRegistryChange[] = [];
+
+/** Read the whole registry from native and make it the in-process copy. */
+const readRegistry = async (): Promise<DownloadEntry[]> => {
+    if (!native) return cachedRegistry ?? [];
+    if (readsInFlight === 0) changesDuringReads = [];
+    const firstChange = changesDuringReads.length;
+    readsInFlight += 1;
+    try {
+        const listed = await native.list();
+        const entries = changesDuringReads
+            .slice(firstChange)
+            .reduce((held, change) => applyDownloadRegistryChange(held, change).entries, listed);
+        cachedRegistry = entries;
+        return entries;
+    } finally {
+        readsInFlight -= 1;
+    }
+};
+
+const readRegistryAndNotify = () => {
+    void readRegistry()
+        .then((entries) => notifyListeners(entries, false))
+        .catch((error) => androidLog.error('Could not read the downloads registry', { error }));
+};
 
 const installNativeSubscriptionIfNeeded = () => {
     if (nativeSubscriptionInstalled) return;
     nativeSubscriptionInstalled = true;
     DeviceEventEmitter.addListener(
         'SamoDownloadsChanged',
-        (event: { entries?: DownloadEntry[] } | undefined) => {
-            const next = Array.isArray(event?.entries) ? event!.entries! : [];
-            cachedRegistry = next;
-            for (const listener of listeners) {
-                try {
-                    listener(next);
-                } catch {
-                    // never let a UI listener kill the bridge
-                }
+        (event: Partial<DownloadRegistryChange> | undefined) => {
+            const change: DownloadRegistryChange = {
+                removedIds: event?.removedIds ?? [],
+                upserts: event?.upserts ?? [],
+            };
+            if (readsInFlight > 0) changesDuringReads.push(change);
+            if (cachedRegistry === null) {
+                // Nothing to merge into yet. The first read is bringing the
+                // whole registry, this change included; if it failed, try again.
+                if (readsInFlight === 0) readRegistryAndNotify();
+                return;
             }
+            const { entries, progressOnly } = applyDownloadRegistryChange(cachedRegistry, change);
+            cachedRegistry = entries;
+            notifyListeners(entries, progressOnly);
         },
     );
     // Prime the cache off the native source so the first synchronous reader
     // (e.g., the downloads-state useEffect) doesn't get an empty array.
-    void native?.list().then((entries) => {
-        cachedRegistry = entries;
-        for (const listener of listeners) {
-            try {
-                listener(entries);
-            } catch {
-                // ignore
-            }
-        }
-    });
+    readRegistryAndNotify();
 };
 
-export const subscribeDownloads = (
-    listener: (entries: DownloadEntry[]) => void,
-): (() => void) => {
+export const subscribeDownloads = (listener: DownloadsListener): (() => void) => {
     listeners.add(listener);
     installNativeSubscriptionIfNeeded();
     if (cachedRegistry !== null) {
-        listener(cachedRegistry);
+        listener(cachedRegistry, { progressOnly: false });
     }
     return () => {
         listeners.delete(listener);
     };
 };
 
-export const listDownloads = async (): Promise<DownloadEntry[]> => {
-    if (!native) return cachedRegistry ?? [];
-    const entries = await native.list();
-    cachedRegistry = entries;
-    return entries;
-};
-
-export const setDownloadsPlaybackActive = (active: boolean) => {
-    if (downloadsPlaybackActive === active) {
-        return;
-    }
-    downloadsPlaybackActive = active;
-    void native?.setPlaybackActive(active);
-};
+export const listDownloads = (): Promise<DownloadEntry[]> => readRegistry();
 
 // ---------- Enqueue helpers (orchestration only — native owns the queue) ----------
 
@@ -199,31 +241,27 @@ export interface EnqueueTrackInput {
     trackSubtitle?: string;
 }
 
-export const enqueueDownload = async (
-    input: EnqueueTrackInput,
+/** A collection goes over in one call: one per song took a minute for a long
+ *  playlist, and only the songs sent by then were queued if the app was closed. */
+const enqueueDownloads = async (
+    inputs: EnqueueTrackInput[],
     authentication: ServerAuthenticationResult | null,
-): Promise<DownloadEntry> => {
-    // Attach the auth context so the WORKER can re-freshen the stream token
-    // at transfer time (and on a 401). The sourceUrl's enqueue-time token is
-    // a snapshot that expires in ~30 minutes; queued entries routinely
-    // outlive it.
-    const auth = findSamoAuth(authentication, input.collection.sourceId);
-    const entry = await assertNative().enqueue({
-        audiobookSegment: input.audiobookSegment,
-        collection: input.collection,
-        serverBearer: auth ? getSamoBearerToken(auth) : undefined,
-        serverUrl: auth?.url,
-        sourceUrl: input.sourceUrl,
-        title: input.title,
-        trackId: input.trackId,
-        trackSubtitle: input.trackSubtitle,
+): Promise<{ enqueued: number; skipped: number }> => {
+    const entries = inputs.map((input) => {
+        const auth = findSamoAuth(authentication, input.collection.sourceId);
+        // The sign-in goes along so the worker can get a fresh stream token when
+        // the transfer starts; the one in sourceUrl lasts about 30 minutes.
+        return {
+            ...input,
+            serverBearer: auth ? getSamoBearerToken(auth) : undefined,
+            serverUrl: auth?.url,
+        };
     });
-    // SAF copy is handled by the post-completion side effect installed on
-    // first use (see `installSafCopyDriver`). The native owner doesn't need
-    // to know about SAF at all — the JS side just patches the entry's
-    // localUri once the copy finishes.
+    const enqueued = await assertNative().enqueue(entries);
+    // Moves finished files to the SD card, if one is chosen. Native knows
+    // nothing of it; its row is patched once the file has moved.
     installSafCopyDriver();
-    return entry;
+    return { enqueued, skipped: entries.length - enqueued };
 };
 
 export const enqueueCollectionDownload = async (
@@ -258,31 +296,16 @@ const enqueueMusicCollectionDownload = async (
         type: collectionTypeForDetail(detail.type),
     };
 
-    let enqueued = 0;
-    let skipped = 0;
-    for (const track of downloadable) {
-        const url = track.playback?.url;
-        if (!url) {
-            skipped += 1;
-            continue;
-        }
-        const entry = await enqueueDownload(
-            {
-                collection,
-                sourceUrl: url,
-                title: track.title,
-                trackId: track.id,
-                trackSubtitle: track.subtitle,
-            },
-            authentication,
-        );
-        if (entry.status === 'completed') {
-            skipped += 1;
-        } else {
-            enqueued += 1;
-        }
-    }
-    return { enqueued, skipped };
+    return enqueueDownloads(
+        downloadable.map((track) => ({
+            collection,
+            sourceUrl: track.playback!.url!,
+            title: track.title,
+            trackId: track.id,
+            trackSubtitle: track.subtitle,
+        })),
+        authentication,
+    );
 };
 
 /**
@@ -339,37 +362,23 @@ const enqueueSamoPodcastDownload = async (
     }
 
     const collection = buildPodcastCollection(detail);
-    let enqueued = 0;
-    let skipped = 0;
-    for (const episode of detail.tracks) {
+    const inputs = detail.tracks.flatMap((episode): EnqueueTrackInput[] => {
         const episodeId = episode.episodeId ?? episode.id;
-        if (!episodeId) {
-            continue;
-        }
-        const entry = await enqueueDownload(
+        if (!episodeId) return [];
+        return [
             {
                 collection,
-                sourceUrl: getSamoPodcastEpisodeStreamUrl(
-                    samoAuth,
-                    episodeId,
-                    streamToken ? { streamToken } : undefined,
-                ),
+                sourceUrl: getSamoPodcastEpisodeStreamUrl(samoAuth, episodeId, { streamToken }),
                 title: episode.title,
                 trackId: episodeId,
                 trackSubtitle: episode.subtitle,
             },
-            authentication,
-        );
-        if (entry.status === 'completed') {
-            skipped += 1;
-        } else {
-            enqueued += 1;
-        }
-    }
-    if (enqueued === 0 && skipped === 0) {
+        ];
+    });
+    if (inputs.length === 0) {
         return { enqueued: 0, reason: 'No episodes were found for this podcast.', skipped: 0 };
     }
-    return { enqueued, skipped };
+    return enqueueDownloads(inputs, authentication);
 };
 
 const enqueueSamoSinglePodcastEpisode = async (
@@ -401,21 +410,23 @@ const enqueueSamoSinglePodcastEpisode = async (
         };
     }
 
-    const entry = await enqueueDownload(
-        {
-            collection: buildPodcastCollection(detail),
-            sourceUrl: getSamoPodcastEpisodeStreamUrl(
-                samoAuth,
-                episodeId,
-                streamToken ? { streamToken } : undefined,
-            ),
-            title,
-            trackId: episodeId,
-            trackSubtitle: subtitle,
-        },
+    const { enqueued } = await enqueueDownloads(
+        [
+            {
+                collection: buildPodcastCollection(detail),
+                sourceUrl: getSamoPodcastEpisodeStreamUrl(
+                    samoAuth,
+                    episodeId,
+                    streamToken ? { streamToken } : undefined,
+                ),
+                title,
+                trackId: episodeId,
+                trackSubtitle: subtitle,
+            },
+        ],
         authentication,
     );
-    return { enqueued: entry.status !== 'completed' };
+    return { enqueued: enqueued > 0 };
 };
 
 const enqueueAudiobookDownload = async (
@@ -480,41 +491,27 @@ const enqueueAudiobookDownload = async (
         type: 'audiobook',
     };
 
-    let enqueued = 0;
-    let skipped = 0;
-    for (let i = 0; i < files.length; i += 1) {
-        const file = files[i]!;
-        const entry = await enqueueDownload(
-            {
-                audiobookSegment:
-                    files.length > 1
-                        ? {
-                              durationSeconds: file.durationSeconds,
-                              index: i,
-                              startOffsetSeconds: file.startOffsetSeconds ?? 0,
-                          }
-                        : undefined,
-                collection,
-                sourceUrl: getSamoAudiobookStreamUrl(auth, detail.id, {
-                    mediaFileId: file.mediaFileId,
-                    ...(streamToken ? { streamToken } : {}),
-                }),
-                title:
-                    files.length === 1
-                        ? detail.title
-                        : `${detail.title} · Part ${i + 1}`,
-                trackId: `${detail.id}:file:${file.mediaFileId}`,
-                trackSubtitle: detail.subtitle,
-            },
-            authentication,
-        );
-        if (entry.status === 'completed') {
-            skipped += 1;
-        } else {
-            enqueued += 1;
-        }
-    }
-    return { enqueued, skipped };
+    return enqueueDownloads(
+        files.map((file, i) => ({
+            audiobookSegment:
+                files.length > 1
+                    ? {
+                          durationSeconds: file.durationSeconds,
+                          index: i,
+                          startOffsetSeconds: file.startOffsetSeconds ?? 0,
+                      }
+                    : undefined,
+            collection,
+            sourceUrl: getSamoAudiobookStreamUrl(auth, detail.id, {
+                mediaFileId: file.mediaFileId,
+                streamToken,
+            }),
+            title: files.length === 1 ? detail.title : `${detail.title} · Part ${i + 1}`,
+            trackId: `${detail.id}:file:${file.mediaFileId}`,
+            trackSubtitle: detail.subtitle,
+        })),
+        authentication,
+    );
 };
 
 const enqueuePodcastDownload = async (
@@ -561,17 +558,19 @@ export const enqueueSingleMusicTrackDownload = async (
         title: track.album ?? track.title,
         type: 'album',
     };
-    const entry = await enqueueDownload(
-        {
-            collection,
-            sourceUrl: url,
-            title: track.title,
-            trackId: track.id,
-            trackSubtitle: track.subtitle ?? track.artist,
-        },
+    const { enqueued } = await enqueueDownloads(
+        [
+            {
+                collection,
+                sourceUrl: url,
+                title: track.title,
+                trackId: track.id,
+                trackSubtitle: track.subtitle ?? track.artist,
+            },
+        ],
         authentication,
     );
-    return { enqueued: entry.status !== 'completed' };
+    return { enqueued: enqueued > 0 };
 };
 
 export const enqueueSinglePodcastEpisodeDownload = async (
@@ -604,35 +603,6 @@ export const enqueueSinglePodcastEpisodeDownload = async (
     );
 };
 
-export const enqueueHomeItemDownload = async (
-    item: MobileHomeItem,
-    authentication: ServerAuthenticationResult | null,
-): Promise<DownloadEntry | null> => {
-    const url = item.playback?.url;
-    const sourceId = item.source?.id;
-    if (!url || !sourceId) {
-        return null;
-    }
-    const collection: DownloadCollectionInfo = {
-        artworkUrl: item.artworkUrl,
-        id: item.id,
-        sourceId,
-        subtitle: item.subtitle,
-        title: item.title,
-        type: collectionTypeForHomeItem(item),
-    };
-    return enqueueDownload(
-        {
-            collection,
-            sourceUrl: url,
-            title: item.title,
-            trackId: item.id,
-            trackSubtitle: item.subtitle,
-        },
-        authentication,
-    );
-};
-
 // ---------- Single-entry lifecycle (thin native passthroughs) ----------
 
 export const cancelDownload = async (id: string): Promise<void> => {
@@ -645,8 +615,11 @@ export const removeDownload = async (id: string): Promise<void> => {
     // discovery then recovers the row from the sidecar (its file still exists)
     // on the next mount. Delete the SAF document here so the removal sticks.
     // Best-effort: the file-existence prune is the backstop either way.
-    const localUri = (cachedRegistry ?? []).find((entry) => entry.id === id)?.localUri;
-    if (localUri?.startsWith('content://')) {
+    const entries = cachedRegistry ?? [];
+    const localUri = entries.find((entry) => entry.id === id)?.localUri;
+    // Two playlists with the same song play it from the same file.
+    const isShared = entries.some((entry) => entry.id !== id && entry.localUri === localUri);
+    if (localUri?.startsWith('content://') && !isShared) {
         try {
             await FileSystem.StorageAccessFramework.deleteAsync(localUri);
         } catch {
@@ -662,13 +635,20 @@ export const retryAllFailedDownloads = async (): Promise<void> => {
 };
 
 export const clearAllDownloads = async (): Promise<void> => {
+    const onCard = new Set(
+        (await readRegistry()).flatMap(({ localUri }) =>
+            localUri?.startsWith('content://') ? [localUri] : [],
+        ),
+    );
     await assertNative().clearAll();
+    // Native deletes the files in its own storage only.
+    await deleteSafDocuments([...onCard]);
     // A deliberate clear must leave nothing for discovery to reconcile against.
     // The native registry is empty now, but the JS-exported sidecars (internal
     // copy + the SAF copy on the user's tree) still hold the just-cleared rows;
     // without wiping them, the next DownloadsScreen mount's
-    // discoverDownloadsOnDisk() reads them back and replaceAll()s every
-    // "deleted" entry straight into the registry — the phantom-resurrection bug.
+    // discoverDownloadsOnDisk() reads them back and puts every "deleted" entry
+    // straight into the registry — the phantom-resurrection bug.
     await clearRegistrySidecars();
 };
 
@@ -687,9 +667,7 @@ export const resumeDownloadsOnForeground = async (
     // because the playback hook still calls it on AppState 'active'; making
     // it a no-op rather than removing the call site avoids churn in a hook
     // we'd rather leave alone right now.
-    void assertNative().list().then((entries) => {
-        cachedRegistry = entries;
-    });
+    readRegistryAndNotify();
 };
 
 // ---------- Lookups (synchronous-on-cache, async refresh) ----------
@@ -707,8 +685,7 @@ export const getLocalDownloadForTrack = async (
     sourceId: string,
 ): Promise<{ localUri: string; sourceUrl: string } | null> => {
     if (!native) return null;
-    const entries = cachedRegistry ?? (await native.list());
-    cachedRegistry = entries;
+    const entries = cachedRegistry ?? (await readRegistry());
     const match = entries.find(
         (entry) =>
             entry.trackId === trackId &&
@@ -756,8 +733,7 @@ export const getOfflineAudiobookFiles = async (
     sourceId: string,
 ): Promise<OfflineAudiobookFile[]> => {
     if (!native) return [];
-    const entries = cachedRegistry ?? (await native.list());
-    cachedRegistry = entries;
+    const entries = cachedRegistry ?? (await readRegistry());
     const matches = entries.filter(
         (entry) =>
             entry.status === 'completed' &&
@@ -896,8 +872,7 @@ const persistStorageLocation = async (
             return;
         }
         await fsSetItem(STORAGE_LOCATION_KEY, JSON.stringify(pref));
-        const entries = cachedRegistry ?? (native ? await native.list() : []);
-        cachedRegistry = entries;
+        const entries = cachedRegistry ?? (await readRegistry());
         if (entries.length > 0) {
             void exportRegistrySidecar(entries);
         }
@@ -936,102 +911,51 @@ export const resetStorageLocation = async (): Promise<void> => {
 
 // ---------- SAF post-copy (entries finish on internal, then optionally move) ----------
 
+/** Files, not rows: playlists that share a song share its file. */
 const safCopyAttempted = new Set<string>();
 let safCopyDriverInstalled = false;
+/** One thing at a time on the card. A whole library moving at once would leave
+ *  it, and everything else that reads from it, no room to breathe. */
+let cardWork: Promise<void> = Promise.resolve();
+
+const queueMovesToCard = (entries: DownloadEntry[]) => {
+    for (const entry of entries) {
+        if (
+            entry.status === 'completed' &&
+            entry.localUri &&
+            !entry.localUri.startsWith('content://') &&
+            !safCopyAttempted.has(entry.localUri)
+        ) {
+            safCopyAttempted.add(entry.localUri);
+            cardWork = cardWork.then(() => moveToCard(entry)).then(
+                () => undefined,
+                (error) => androidLog.error('Could not move a download', { error }),
+            );
+        }
+    }
+};
 
 const installSafCopyDriver = () => {
     if (safCopyDriverInstalled) return;
     safCopyDriverInstalled = true;
-    subscribeDownloads((entries) => {
-        for (const entry of entries) {
-            if (
-                entry.status === 'completed' &&
-                entry.localUri &&
-                !entry.localUri.startsWith('content://') &&
-                !safCopyAttempted.has(entry.id)
-            ) {
-                safCopyAttempted.add(entry.id);
-                void tryMoveCompletedFileToSaf(entry);
-            }
-        }
-    });
+    subscribeDownloads(queueMovesToCard);
 };
 
-const mimeTypeForFileName = (fileName: string): string => {
-    const ext = fileName.toLowerCase().split('.').pop() ?? '';
-    if (ext === 'mp3') return 'audio/mpeg';
-    if (ext === 'm4a' || ext === 'aac') return 'audio/mp4';
-    if (ext === 'flac') return 'audio/flac';
-    if (ext === 'ogg' || ext === 'opus') return 'audio/ogg';
-    if (ext === 'wav') return 'audio/wav';
-    return 'audio/*';
-};
-
-const sanitizeForPath = (value: string): string =>
-    value.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80) || 'item';
-
-const tryMoveCompletedFileToSaf = async (
-    entry: DownloadEntry,
-): Promise<void> => {
-    if (!entry.localUri || entry.status !== 'completed') return;
-    const pref = await getStorageLocation();
-    if (!pref.treeUri) return;
-    if (entry.localUri.startsWith('content://')) return;
-
-    let info: FileSystem.FileInfo;
-    try {
-        info = await FileSystem.getInfoAsync(entry.localUri);
-    } catch {
-        return;
-    }
-    if (!info.exists) return;
-
-    const trackFileName = sanitizeForPath(entry.trackId) + '.audio';
-    const mimeType = mimeTypeForFileName(trackFileName);
-
-    if (isNativeSafCopyAvailable()) {
-        const safUri = await streamCopyToSaf(
-            entry.localUri,
-            pref.treeUri,
-            trackFileName,
-            mimeType,
-        );
-        if (safUri) {
-            try {
-                await FileSystem.deleteAsync(entry.localUri, { idempotent: true });
-            } catch {
-                // best-effort
-            }
-            await native?.patchLocalUri(entry.id, safUri);
-            return;
-        }
-    }
-
-    const size = info.size ?? 0;
-    if (size > SAF_COPY_MAX_BYTES) {
-        return;
-    }
-    try {
-        const safFileUri = await FileSystem.StorageAccessFramework.createFileAsync(
-            pref.treeUri,
-            trackFileName,
-            mimeType,
-        );
-        const base64 = await FileSystem.readAsStringAsync(entry.localUri, {
-            encoding: FileSystem.EncodingType.Base64,
-        });
-        await FileSystem.writeAsStringAsync(safFileUri, base64, {
-            encoding: FileSystem.EncodingType.Base64,
-        });
-        try {
-            await FileSystem.deleteAsync(entry.localUri, { idempotent: true });
-        } catch {
-            // best-effort
-        }
-        await native?.patchLocalUri(entry.id, safFileUri);
-    } catch {
-        // best-effort
-    }
+/** False when it stays where it is: no card, or no room on it. */
+const moveToCard = async (entry: DownloadEntry): Promise<boolean> => {
+    const { treeUri } = await getStorageLocation();
+    if (!treeUri || !entry.localUri) return false;
+    const cardUri = await streamCopyToSaf(
+        entry.localUri,
+        treeUri,
+        getCardFileName(entry.trackId),
+        'audio/*',
+    );
+    if (!cardUri) return false;
+    // The registry first: at no moment may it name a file that is gone.
+    await native?.patchLocalUri(entry.id, cardUri);
+    await FileSystem.deleteAsync(entry.localUri, { idempotent: true }).catch(() => undefined);
+    return true;
 };
 
 export const migrateCompletedDownloadsToStorage = async (): Promise<{
@@ -1050,8 +974,7 @@ export const migrateCompletedDownloadsToStorage = async (): Promise<{
         };
     }
 
-    const entries = native ? await native.list() : cachedRegistry ?? [];
-    cachedRegistry = entries;
+    const entries = await readRegistry();
     let failed = 0;
     let migrated = 0;
     let skipped = 0;
@@ -1065,11 +988,10 @@ export const migrateCompletedDownloadsToStorage = async (): Promise<{
             skipped += 1;
             continue;
         }
-        try {
-            safCopyAttempted.delete(entry.id);
-            await tryMoveCompletedFileToSaf(entry);
+        safCopyAttempted.add(entry.localUri);
+        if (await moveToCard(entry).catch(() => false)) {
             migrated += 1;
-        } catch {
+        } else {
             failed += 1;
         }
     }
@@ -1161,60 +1083,73 @@ const clearRegistrySidecars = async (
     }
 };
 
-/**
- * Drop `completed` entries whose downloaded file no longer exists — the keep/
- * prune rule lives in `download-reconcile`; this only supplies the I/O (a single
- * SAF tree listing + per-file stats for internal `file://` rows). SAF stats run
- * in parallel since registry order isn't semantically meaningful (the screen
- * re-sorts).
- */
-const pruneCompletedEntriesMissingFiles = async (
-    entries: DownloadEntry[],
-    storage: StorageLocationPreference,
-): Promise<DownloadEntry[]> => {
-    let safFileKeys: Set<string> | null = null;
-    if (storage.treeUri) {
-        try {
-            const listed = await listSafDownloadAudioFiles(storage.treeUri);
-            safFileKeys = buildSafFileKeySet(listed.map((file) => file.uri));
-        } catch {
-            safFileKeys = null;
-        }
+/** Whether the file a recovery manifest speaks of is really there. */
+const isFileThere = async (uri: string, card: CardIndex): Promise<boolean> => {
+    if (uri.startsWith('content://')) {
+        const file = findCardFile(card, uri);
+        return file !== undefined && file.size !== 0;
     }
-
-    const kept: DownloadEntry[] = [];
-    const fileChecks: Promise<void>[] = [];
-    for (const entry of entries) {
-        const decision = decideEntry(entry, safFileKeys);
-        if (decision.kind === 'keep') {
-            kept.push(entry);
-        } else if (decision.kind === 'stat-file') {
-            fileChecks.push(
-                (async () => {
-                    let exists = false;
-                    try {
-                        exists = (await FileSystem.getInfoAsync(decision.uri)).exists;
-                    } catch {
-                        exists = false;
-                    }
-                    if (exists) kept.push(entry);
-                })(),
-            );
-        }
-        // decision.kind === 'prune' → drop it.
+    try {
+        return (await FileSystem.getInfoAsync(uri)).exists;
+    } catch {
+        return false;
     }
-    await Promise.all(fileChecks);
-    return kept;
 };
 
 let discoveryInFlight: Promise<void> | null = null;
+let discoveredThisSession = false;
 
 /**
- * Reconcile the native registry against orphaned `.audio` files found on
- * internal storage or on the user's SAF tree. Called on a fresh launch (after
- * a reinstall, the registry might be empty but the files are still on the SD
- * card) and after the user picks a new SAF location. Best-effort — failures
- * fall back to the registry as-is.
+ * Discovery for the Downloads screen. It reads every file on the device, and
+ * nothing it looks for can appear while the app is running, so once is enough.
+ */
+export const discoverDownloadsOncePerSession = async (): Promise<void> => {
+    if (discoveredThisSession) return;
+    discoveredThisSession = true;
+    await discoverDownloadsOnDisk();
+};
+
+/**
+ * For downloads kept on an SD card: move over what finished while the app was
+ * closed, and fetch again what has gone from the card.
+ */
+export const tendSdCardDownloads = async (): Promise<void> => {
+    if (!(await getStorageLocation()).treeUri) return;
+    // What is on the card already needs no moving there.
+    await discoverDownloadsOncePerSession();
+    installSafCopyDriver();
+};
+
+/**
+ * Copies on the SD card that no download uses. Older versions wrote a song there
+ * again under a new name each time they lost sight of it.
+ */
+export const findSpareDownloadCopies = async (): Promise<CardFile[]> => {
+    const { treeUri } = await getStorageLocation();
+    const files = treeUri ? await listSafDownloadAudioFiles(treeUri) : null;
+    return files ? findSpareCopies(await readRegistry(), files) : [];
+};
+
+export const deleteSpareDownloadCopies = async (): Promise<void> => {
+    await discoverDownloadsOnDisk();
+    const work = cardWork.then(async () => {
+        // Looked up here, with nothing else writing to the card.
+        const spares = await findSpareDownloadCopies();
+        await deleteSafDocuments(spares.map((file) => file.uri));
+    });
+    cardWork = work.catch(() => undefined);
+    await work;
+    // Downloads that found the card full have room now.
+    safCopyAttempted.clear();
+    queueMovesToCard(await readRegistry());
+};
+
+/**
+ * Hold the registry against the files in the user's SD card folder, which only
+ * JS can list. A download whose file is gone from it is fetched again; a file
+ * whose row is gone, as after a reinstall, gets its row back. Runs once a launch
+ * and after the user picks a folder. Files in internal storage are native's own
+ * to check.
  */
 export const discoverDownloadsOnDisk = async (): Promise<void> => {
     if (discoveryInFlight) {
@@ -1223,8 +1158,7 @@ export const discoverDownloadsOnDisk = async (): Promise<void> => {
     }
 
     discoveryInFlight = (async () => {
-        const current = native ? await native.list() : [];
-        cachedRegistry = current;
+        const current = await readRegistry();
         const storage = await getStorageLocation();
 
         // Pull in any sidecar registry rows that aren't already represented
@@ -1246,51 +1180,52 @@ export const discoverDownloadsOnDisk = async (): Promise<void> => {
         } catch {
             // best-effort
         }
-        if (storage.treeUri) {
-            try {
-                const listed = await listSafDownloadAudioFiles(storage.treeUri);
-                const sidecar = listed.find((doc) => doc.name === REGISTRY_SIDECAR_FILENAME);
-                if (sidecar) {
-                    const raw = await readSafTextDocument(sidecar.uri);
-                    if (raw) sidecarEntries.push(...parseSidecarPayload(raw));
-                }
-            } catch {
-                // best-effort
-            }
+        // Null means the card couldn't be read, and then nothing is missed on it.
+        const files = storage.treeUri
+            ? await listSafDownloadAudioFiles(storage.treeUri)
+            : null;
+        const sidecar = files?.find((file) => file.name === REGISTRY_SIDECAR_FILENAME);
+        if (sidecar) {
+            const raw = await readSafTextDocument(sidecar.uri);
+            if (raw) sidecarEntries.push(...parseSidecarPayload(raw));
         }
 
-        const byId = new Map(current.map((entry) => [entry.id, entry]));
+        // A download that moved to the card while we were listing it was looked
+        // for at its old address.
+        const known = new Map((await readRegistry()).map((entry) => [entry.id, entry]));
+        const unchanged = current.filter(
+            (entry) => known.get(entry.id)?.localUri === entry.localUri,
+        );
+        const { missingIds, moved } =
+            storage.treeUri && files
+                ? holdAgainstCard(unchanged, storage.treeUri, files)
+                : { missingIds: [], moved: {} };
+
+        // The manifest holds finished downloads only. A row in any other state
+        // has no file to recover, and bringing one back would revive something
+        // the user removed.
+        const card = indexCardFiles(files ?? []);
+        const recovered = new Map<string, DownloadEntry>();
         for (const candidate of sidecarEntries) {
-            // The sidecar is a recovery manifest for FINISHED downloads whose
-            // files outlived their registry row (e.g. after a reinstall). A
-            // queued/downloading/failed/canceled candidate has no file to
-            // recover, so resurrecting it just revives a row the user already
-            // removed — it would slip past the file-existence prune below
-            // (that only judges `completed` rows) and reappear on every mount.
-            // Only completed candidates are eligible to come back.
-            if (!isResurrectableSidecarEntry(candidate)) continue;
-            if (!byId.has(candidate.id)) {
-                byId.set(candidate.id, candidate);
+            if (known.has(candidate.id) || recovered.has(candidate.id)) continue;
+            if (!candidate.localUri || !isResurrectableSidecarEntry(candidate)) continue;
+            if (await isFileThere(candidate.localUri, card)) {
+                recovered.set(candidate.id, candidate);
             }
         }
-        const merged = [...byId.values()];
 
-        // Reconcile against bytes that actually exist on disk. This both stops
-        // the sidecar from resurrecting dead rows AND self-heals a registry
-        // that already accumulated phantoms (completed rows whose files were
-        // deleted out from under them).
-        const reconciled = await pruneCompletedEntriesMissingFiles(merged, storage);
-
-        if (!sameRegistryById(reconciled, current)) {
-            await native?.replaceAll(reconciled);
-            cachedRegistry = reconciled;
-            // Keep the sidecars consistent with the reconciled truth so they
-            // can't keep proposing dead rows on the next pass.
-            if (reconciled.length > 0) {
-                void exportRegistrySidecar(reconciled);
-            } else {
-                void clearRegistrySidecars(storage);
-            }
+        if (missingIds.length > 0 || Object.keys(moved).length > 0 || recovered.size > 0) {
+            androidLog.info('Held the downloads against the SD card', {
+                missing: missingIds.length,
+                moved: Object.keys(moved).length,
+                recovered: recovered.size,
+            });
+            await native?.reconcile(missingIds, moved, [...recovered.values()]);
+            void exportRegistrySidecar(await readRegistry());
+        } else if (files && !sidecar && known.size > 0) {
+            // The next pass needs our list there to tell an empty folder from an
+            // unreadable one.
+            void exportRegistrySidecar(await readRegistry());
         }
     })().finally(() => {
         discoveryInFlight = null;
@@ -1298,6 +1233,7 @@ export const discoverDownloadsOnDisk = async (): Promise<void> => {
 
     await discoveryInFlight;
 };
+
 const collectionTypeForDetail = (
     detailType: MobileMediaDetail['type'],
 ): DownloadCollectionInfo['type'] => {
@@ -1307,21 +1243,6 @@ const collectionTypeForDetail = (
         case MobileMediaDetailType.AUDIOBOOK:
             return 'audiobook';
         case MobileMediaDetailType.PODCAST:
-            return 'podcast';
-        default:
-            return 'album';
-    }
-};
-
-const collectionTypeForHomeItem = (
-    item: MobileHomeItem,
-): DownloadCollectionInfo['type'] => {
-    switch (item.type) {
-        case ('playlist' as MobileHomeItem['type']):
-            return 'playlist';
-        case ('audiobook' as MobileHomeItem['type']):
-            return 'audiobook';
-        case ('podcast' as MobileHomeItem['type']):
             return 'podcast';
         default:
             return 'album';

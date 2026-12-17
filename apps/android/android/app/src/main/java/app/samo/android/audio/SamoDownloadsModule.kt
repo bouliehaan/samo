@@ -5,6 +5,7 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 
@@ -20,13 +21,16 @@ class SamoDownloadsModule(
 
     init {
         SamoDownloads.init(reactContext)
-        unsubscribe = SamoDownloads.subscribe { entries ->
-            // The event payload is the full registry. The JS shim diff-checks
-            // on a `signature` it derives so listeners can no-op on idempotent
-            // emits (e.g., the warmup callback that fires synchronously on
-            // subscribe).
+        SamoServerAddress.watch(reactContext)
+        unsubscribe = SamoDownloads.subscribe { change ->
+            // Only the rows that moved; the JS shim merges them into the copy
+            // it read with list().
             val event = Arguments.createMap()
-            event.putArray("entries", SamoDownloads.toWritableArray(entries))
+            event.putArray("upserts", SamoDownloads.toWritableArray(change.upserts))
+            event.putArray(
+                "removedIds",
+                Arguments.createArray().apply { change.removedIds.forEach(::pushString) },
+            )
             reactContext
                 .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
                 .emit(EVENT_REGISTRY_CHANGED, event)
@@ -51,11 +55,12 @@ class SamoDownloadsModule(
     fun removeListeners(count: Int) = Unit
 
     @ReactMethod
-    fun enqueue(input: ReadableMap, promise: Promise) {
+    fun enqueue(inputs: ReadableArray, promise: Promise) {
         try {
-            val entry = parseEntryInput(input)
-            val resolved = SamoDownloads.enqueue(reactContext, entry)
-            promise.resolve(resolved.toMap())
+            val entries = (0 until inputs.size()).map { parseEntryInput(inputs.getMap(it)!!) }
+            val resolved = SamoDownloads.enqueue(reactContext, entries)
+            // How many are still to come, the rest being on the phone already.
+            promise.resolve(resolved.count { it.status != SamoDownloads.Status.Completed })
         } catch (error: Exception) {
             promise.reject("SAMO_DOWNLOADS_ERROR", error.message, error)
         }
@@ -102,12 +107,6 @@ class SamoDownloadsModule(
     }
 
     @ReactMethod
-    fun setPlaybackActive(active: Boolean, promise: Promise) {
-        SamoDownloads.setPlaybackThrottle(active)
-        promise.resolve(null)
-    }
-
-    @ReactMethod
     fun getDownloadsRootUri(promise: Promise) {
         promise.resolve(SamoDownloads.downloadsRootUri(reactContext))
     }
@@ -119,19 +118,23 @@ class SamoDownloadsModule(
     }
 
     @ReactMethod
-    fun replaceAll(entries: com.facebook.react.bridge.ReadableArray, promise: Promise) {
-        val parsed = mutableListOf<SamoDownloads.Entry>()
-        for (i in 0 until entries.size()) {
-            val entry = entries.getMap(i) ?: continue
-            try {
-                parsed.add(parseFullEntry(entry))
-            } catch (error: Exception) {
-                // Skip malformed rows from the JS discovery pass rather than
-                // crashing the whole reconciliation; the next pass will see
-                // the file again and try once more.
-            }
+    fun reconcile(
+        missingIds: ReadableArray,
+        moved: ReadableMap,
+        recovered: ReadableArray,
+        promise: Promise,
+    ) {
+        val entries = (0 until recovered.size()).mapNotNull { i ->
+            // A malformed row is skipped; the next pass sees its file again.
+            runCatching { parseFullEntry(recovered.getMap(i)!!) }.getOrNull()
         }
-        SamoDownloads.replaceAll(reactContext, parsed)
+        val missing = (0 until missingIds.size()).mapNotNull { missingIds.getString(it) }
+        SamoDownloads.reconcile(
+            reactContext,
+            missing,
+            moved.toHashMap().mapValues { it.value.toString() },
+            entries,
+        )
         promise.resolve(null)
     }
 

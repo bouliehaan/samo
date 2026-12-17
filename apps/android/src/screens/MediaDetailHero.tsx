@@ -107,7 +107,6 @@ const DetailDownloadButton = memo(function DetailDownloadButton({
 }) {
     const [isDownloadRequested, setIsDownloadRequested] = useState(false);
     const [collectionDownloads, setCollectionDownloads] = useState<DownloadEntry[]>([]);
-    const collectionDownloadsSignatureRef = useRef('');
 
     useEffect(() => {
         setIsDownloadRequested(false);
@@ -120,24 +119,13 @@ const DetailDownloadButton = memo(function DetailDownloadButton({
                     entry.collection.sourceId === detail.source.id &&
                     entry.collection.id === detail.id,
             );
-            const nextSignature = nextDownloads
-                .map((entry) =>
-                    [
-                        entry.id,
-                        entry.status,
-                        entry.progress ?? '',
-                        entry.bytesDownloaded ?? '',
-                        entry.totalBytes ?? '',
-                        entry.localUri ?? '',
-                        entry.errorMessage ?? '',
-                    ].join(':'),
-                )
-                .join('|');
-            if (collectionDownloadsSignatureRef.current === nextSignature) {
-                return;
-            }
-            collectionDownloadsSignatureRef.current = nextSignature;
-            setCollectionDownloads(nextDownloads);
+            // A row nothing happened to is the same object as before.
+            setCollectionDownloads((held) =>
+                held.length === nextDownloads.length &&
+                held.every((entry, index) => entry === nextDownloads[index])
+                    ? held
+                    : nextDownloads,
+            );
         });
         return () => {
             unsubscribe();

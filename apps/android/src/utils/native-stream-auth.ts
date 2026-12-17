@@ -58,7 +58,10 @@ export const attachNativeStreamCredentials = (
     // external (direct podcast enclosure). It MUST still get credentials —
     // native uses them for the proxy fallback mint AND for the progress-sync
     // PATCH that keeps resume positions flowing while JS is asleep.
+    // A downloaded one does too: native has to know which song the file is, to
+    // fetch it from the server should the file turn out to be gone.
     if (
+        !/^(file|content):/.test(item.url) &&
         !isSamoApiStreamUrl(item.url) &&
         !isSamoApiStreamUrl(item.castUrl) &&
         !isSamoApiStreamUrl(item.serverStreamUrl)

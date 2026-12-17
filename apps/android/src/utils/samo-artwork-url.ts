@@ -13,6 +13,7 @@ import {
     getSamoMetadataImageUrl,
     getSamoPodcastEpisodeStreamUrl,
     ensureSamoStreamToken,
+    getCachedSamoStreamToken,
     type ServerAuthenticationResult,
 } from '@samo/core/server';
 
@@ -374,10 +375,16 @@ export const resolveNativeArtworkUrl = (
  * Queue items keep the stream URL they were built with. samo stream tokens
  * expire after ~30 minutes, so each track start must rewrite `url` (and
  * `castUrl` when present) with a current token or auto-advance dies mid-queue.
+ *
+ * Only what needs a token waits for one. Native finds the token for a song or an
+ * episode itself, when and if it has to open a stream: one that is on the phone
+ * starts without asking the server for anything. A cast receiver is handed the
+ * URL as it is, so `casting` waits.
  */
 export const preparePlaybackItemForNative = async (
     item: MobilePlayableAudio,
     serverConnection: ServerAuthenticationResult | null,
+    options?: { casting?: boolean },
 ): Promise<MobilePlayableAudio> => {
     const contentSource = getContentSourceFromPlaybackItem(item, serverConnection);
     const sourceAuth = contentSource
@@ -388,8 +395,14 @@ export const preparePlaybackItemForNative = async (
         findAuthenticationForPlaybackUrl(item.castUrl, serverConnection);
     const auth = sourceAuth ?? urlAuth;
 
+    const nativeFindsToken =
+        !options?.casting && (item.source === 'music' || item.source === 'podcast');
     let streamToken: string | undefined;
-    if (auth) {
+    if (auth && nativeFindsToken) {
+        streamToken = getCachedSamoStreamToken(auth);
+        // For the next one.
+        if (!streamToken) void ensureSamoStreamToken(auth).catch(() => undefined);
+    } else if (auth) {
         streamToken = await ensureSamoStreamToken(auth).catch(() => undefined);
     }
 
@@ -446,7 +459,7 @@ export const preparePlaybackItemForNative = async (
         if (item.castUrl) {
             nextCastUrl = finalizeSamoMediaUrl(auth, item.castUrl, streamToken) ?? item.castUrl;
         }
-    } else if (auth) {
+    } else if (auth && !nativeFindsToken) {
         const bearer = getSamoBearerToken(auth);
         if (bearer && (isSamoApiMediaUrl(item.url) || (item.castUrl && isSamoApiMediaUrl(item.castUrl)))) {
             httpHeaders = { ...httpHeaders, Authorization: `Bearer ${bearer}` };

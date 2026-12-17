@@ -51,7 +51,6 @@ import {
 } from './src/services/catalog/catalog-sync-events';
 import { startCatalogChangeStream, stopCatalogChangeStream } from './src/services/catalog-change-stream';
 import { resumeDownloadsOnForeground } from './src/services/download-manager';
-import { topUpDownloadedPlaylists } from './src/services/downloaded-playlist-topup';
 import { refreshHomeFromMirror } from './src/services/home-flow';
 import { dropCachedMediaDetailsAfterSync } from './src/services/media-detail-freshness';
 import { refreshOpenMediaDetailAfterSync } from './src/handlers/media-detail-handlers';
@@ -168,10 +167,6 @@ const flushPostSyncRefresh = () => {
                     await traceAsync('catalog.prefetchArtwork', () =>
                         prefetchCatalogArtwork(auth),
                     );
-                    // A sync is also when a playlist edited on another client
-                    // shows up. If we hold that playlist offline, the tracks it
-                    // gained belong offline too.
-                    await topUpDownloadedPlaylists();
                 } catch (error) {
                     console.error('[catalog] post-sync derive/prefetch failed', error);
                 }

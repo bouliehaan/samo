@@ -3,11 +3,9 @@ import { type ServerAuthenticationResult } from '@samo/core/server';
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import { AppState } from 'react-native';
 
-import { setDownloadsPlaybackActive } from '../services/download-manager';
 import type { PlaybackProgressContext } from '../services/playback-progress';
 import { useAppSessionSelector } from '../state/app-session';
 import { type AndroidPlaybackQueue } from '../state/playback-queue-store';
-import { selectAndroidPlaybackStatus, useAndroidPlaybackState } from '../state/playback-store';
 import {
     createNativePlaybackContext,
     type AndroidPlayItemOptions,
@@ -72,7 +70,6 @@ export function useAndroidNativePlayback(options: {
     // full session store changes on every recents/favorites write, which used
     // to re-render this hook (and recreate its callbacks) constantly.
     const castConnected = useAppSessionSelector((state) => state.castState.isConnected);
-    const playbackStatus = useAndroidPlaybackState(selectAndroidPlaybackStatus);
 
     const ctxRef = useRef<NativePlaybackContext | null>(null);
     if (ctxRef.current === null) {
@@ -98,10 +95,6 @@ export function useAndroidNativePlayback(options: {
 
     useEffect(() => attachNativeAudioEventSubscription(ctx), [ctx]);
     useEffect(() => attachNavigationRequestSubscription(ctx), [ctx]);
-
-    useEffect(() => {
-        setDownloadsPlaybackActive(playbackStatus !== 'idle');
-    }, [playbackStatus]);
 
     // Re-hydrates when the persisted last-played item finishes loading, so a
     // recovered idle-native session gets the richest fallback item available.

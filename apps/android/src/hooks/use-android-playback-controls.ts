@@ -353,9 +353,17 @@ export function useAndroidPlaybackControls(options: {
         }
 
         try {
-            if (playbackState.status === 'playing' || playbackState.status === 'buffering') {
+            if (
+                playbackState.status === 'playing' ||
+                playbackState.status === 'buffering' ||
+                playbackState.status === 'waiting_for_network'
+            ) {
                 await pauseAndroidAudio();
-                setAndroidPlaybackState({ ...playbackState, status: 'paused' });
+                setAndroidPlaybackState({
+                    ...playbackState,
+                    message: undefined,
+                    status: 'paused',
+                });
 
                 // Kotlin's Player.Listener.onIsPlayingChanged catches the
                 // true→false edge and tells SamoProgressSync to flush the final

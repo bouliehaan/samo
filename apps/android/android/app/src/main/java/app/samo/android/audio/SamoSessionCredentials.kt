@@ -94,7 +94,12 @@ internal object SamoSessionCredentials {
             }
         }
 
-    private fun match(
+    /** The session a record belongs to, or null when the device is signed out
+     *  of its server. */
+    fun connectionFor(context: Context, claim: Claim): SamoAuthMirror.Connection? =
+        match(claim, SamoAuthMirror.loadSamo(context))
+
+    internal fun match(
         claim: Claim,
         connections: List<SamoAuthMirror.Connection>,
     ): SamoAuthMirror.Connection? {
@@ -107,16 +112,20 @@ internal object SamoSessionCredentials {
         normalizeKey(claim.connectionKey)?.let { key ->
             connections.firstOrNull { connection ->
                 key == normalizeKey(connection.key) ||
-                    key == normalizeKey("${connection.type}:${connection.url}")
+                    connection.everyAddress.any { key == normalizeKey("${connection.type}:$it") }
             }?.let { return it }
         }
 
         normalizeAddress(claim.serverUrl)?.let { address ->
-            connections.firstOrNull { normalizeAddress(it.url) == address }?.let { return it }
+            connections.firstOrNull { connection ->
+                connection.everyAddress.any { normalizeAddress(it) == address }
+            }?.let { return it }
         }
 
         claim.resourceUrl?.takeIf { it.isNotBlank() }?.let { resource ->
-            connections.firstOrNull { isUnder(resource, it.url) }?.let { return it }
+            connections.firstOrNull { connection ->
+                connection.everyAddress.any { isUnder(resource, it) }
+            }?.let { return it }
         }
 
         claim.credential?.takeIf { it.isNotBlank() }?.let { credential ->

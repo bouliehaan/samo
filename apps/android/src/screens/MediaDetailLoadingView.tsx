@@ -75,10 +75,6 @@ import {
 import { TrackPlaylistMenu } from '../components/TrackPlaylistMenu';
 import { type MediaContextMenuKind } from '../contexts/media-context-menu';
 import { type HomeDisplaySection } from '../types/home';
-import {
-    useDownloadedCollectionKeys,
-    useDownloadedTrackKeys,
-} from '../contexts/downloaded-keys';
 import { useMediaContextMenu } from '../contexts/media-context-menu';
 import {
     type DownloadEntry,

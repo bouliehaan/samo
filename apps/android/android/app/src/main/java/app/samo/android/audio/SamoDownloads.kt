@@ -1,95 +1,74 @@
 package app.samo.android.audio
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
-import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.channels.Channel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 
 /**
- * Authoritative store for offline downloads on Android. JS used to own the
- * queue, registry, and lifecycle of every entry; the bytes always moved
- * natively but JS told them when. That coupling is the reason a download could
- * say "queued" forever after the JS process was killed by memory pressure: the
- * native byte-transfer was gone with the process, and JS — when it came back
- * — had no foreground service or worker to revive it.
+ * What is downloaded, and what still has to be.
  *
- * This object owns everything that has to survive that. The registry is loaded
- * from filesDir on first access, mutated under a single-thread executor (so
- * we never need to reason about reentrant mutations from worker callbacks),
- * persisted back to disk with a small debounce, and queued via WorkManager.
- * WorkManager uses `keepUnique` work names per entry id so re-enqueueing the
- * same entry while it's running is a no-op, and OS-killed work resumes on its
- * own via the system scheduler.
+ * The registry is one JSON file in filesDir. One thread owns it: every change
+ * runs there, and each publishes an immutable copy that any thread may read.
+ * [SamoDownloadWorker] works through the queued rows, a few at a time, in a
+ * single WorkManager job, so a thousand-song playlist is a thousand rows here
+ * and not a thousand jobs for the system to juggle.
  *
- * Listener notifications fan out to JS as a single `SamoDownloadsChanged`
- * event with the full registry. JS subscribes to that and stops trying to
- * derive lifecycle state on its own.
+ * Two promises are kept without anybody asking:
+ *  - a downloaded playlist holds every song the playlist has ([topUpPlaylists]);
+ *  - a row that says "downloaded" has its file. One whose file is gone is
+ *    fetched again.
+ *
+ * JS hears about changes as a `SamoDownloadsChanged` event carrying only the
+ * rows that changed. Not the whole registry: that re-serialized every finished
+ * download for each progress tick, and the JS thread fell behind.
  */
 internal object SamoDownloads {
     private const val TAG = "SamoDownloads"
 
-    // The registry file lives alongside the engine's other state. The path is
-    // *internal* (filesDir) — never the SAF location — because the registry is
-    // the source of truth for what's downloaded, and we can't trust SAF
-    // permissions to still be granted at the moment we need to read it.
+    // Internal storage, never the SD card: this is the source of truth for what
+    // is downloaded, and SAF permissions can be gone when it has to be read.
     private const val REGISTRY_FILE = "samo-downloads-registry.json"
     private const val REGISTRY_PERSIST_DEBOUNCE_MS = 750L
-    // 256 KB / 1% are the same thresholds the JS owner used; keep them so the
-    // downloads UI doesn't change visible behavior (the bar moves at the same
-    // rate, the row doesn't re-render 50/sec on a fast Wi-Fi transfer).
-    private const val PROGRESS_BYTES_THRESHOLD = 256L * 1024L
-    private const val PROGRESS_RATIO_THRESHOLD = 0.01
-    private const val LISTENER_NOTIFY_THROTTLE_MS = 150L
-    // Native worker unique name prefix; one WorkManager unique-work chain per
-    // entry id keeps re-enqueues idempotent.
-    private const val WORK_NAME_PREFIX = "samo-download-"
+    /** A change is heard at once, and those on its heels together. Each one has
+     *  the screens work out again what is downloaded and how far along. */
+    private const val LISTENER_NOTIFY_DELAY_MS = 50L
+    private const val LISTENER_NOTIFY_INTERVAL_MS = 500L
 
-    // At most this many transfers stream at once. CoroutineWorkers don't
-    // occupy WorkManager's executor threads, so WITHOUT this gate every
-    // enqueued entry transfers simultaneously — a 1k-track playlist meant
-    // 1k parallel HTTP streams hammering the server, the radio, and the
-    // disk. Excess workers suspend on the semaphore (zero threads held)
-    // with their entries still honestly Queued.
-    private const val MAX_CONCURRENT_TRANSFERS = 3
-    internal val transferSlots = Semaphore(MAX_CONCURRENT_TRANSFERS)
+    private const val QUEUE_WORK = "samo-downloads"
+    private const val QUEUE_WORK_WIFI = "samo-downloads-wifi"
 
-    // Rows the automatic sweep will re-queue in one pass. A user who tapped
-    // "Retry all failed" gets everything at once because they asked for it and
-    // are watching; a sweep that fires unattended should not turn a thousand
-    // dead rows into a thousand WorkManager records and a thousand transfers
-    // queued behind a three-slot gate. The overflow is not lost — it is the
-    // front of the next sweep's queue, half an hour later.
-    private const val MAX_REQUEUES_PER_SWEEP = 50
+    /** How often one song may fail before it waits for the recovery sweep. */
+    private const val MAX_STRIKES = 3
+    private const val STRIKE_DELAY_MS = 10_000L
 
-    // Throttle for the byte transfer. Set by JS at the playback-state edges
-    // (active → throttled, inactive → unthrottled) so a download can't starve
-    // the audio output. Reads happen inside the worker on every chunk.
-    private const val PLAYBACK_DOWNLOAD_THROTTLE_BYTES_PER_SECOND = 512L * 1024L
-    @Volatile private var throttleBytesPerSecond = 0L
+    // True while the player wants to play and has no audio. See [linkIsNeeded].
+    @Volatile var playerStarved = false
 
-    // The IO executor runs registry mutations + the persist debouncer.
-    // SingleThread guarantees no concurrent mutation, so individual entries
-    // never have to be thread-safe themselves. The persist + notify flushers
-    // post back onto this same executor — no other thread touches the cache.
-    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+    /** Transfers stop for as long as this is true: what is playing comes first. */
+    fun linkIsNeeded(context: Context): Boolean =
+        playerStarved || SamoTracks.store(context).needsLink()
+
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "samo-downloads-io")
     }
 
@@ -220,7 +199,19 @@ internal object SamoDownloads {
         // next session for its server puts it back in the queue — see
         // [markWaitingForSignIn] and [resumeWaitingForSignIn].
         val waitingForSignIn: Boolean = false,
+        // Put here by us and not by a tap: a song a downloaded playlist gained,
+        // or one whose file went missing. Goes after what the user asked for,
+        // and only over unmetered networks.
+        val automatic: Boolean = false,
+        // The user took this one song out of a downloaded playlist. Kept, unseen,
+        // so that topping the playlist up does not bring it back.
+        val removedByUser: Boolean = false,
     ) {
+        /** One song of one collection: what a download is a download of. */
+        val slot: Triple<String, String, String>
+            get() = Triple(collection.sourceId, collection.id, trackId)
+
+
         /** Which session this entry's transfer belongs to. Resolved when it
          *  runs, never taken from [serverBearer] — see [SamoSessionCredentials]. */
         val credentialClaim: SamoSessionCredentials.Claim
@@ -255,6 +246,8 @@ internal object SamoDownloads {
                 if (recoveryAttempts > 0) obj.put("recoveryAttempts", recoveryAttempts)
                 lastFailureAt?.let { obj.put("lastFailureAt", it) }
                 if (waitingForSignIn) obj.put("waitingForSignIn", true)
+                if (automatic) obj.put("automatic", true)
+                if (removedByUser) obj.put("removedByUser", true)
             }
 
         fun toMap(): WritableMap = Arguments.createMap().apply {
@@ -305,464 +298,97 @@ internal object SamoDownloads {
                 recoveryAttempts = json.optInt("recoveryAttempts", 0),
                 lastFailureAt = json.optLongOrNull("lastFailureAt"),
                 waitingForSignIn = json.optBoolean("waitingForSignIn", false),
+                automatic = json.optBoolean("automatic", false),
+                removedByUser = json.optBoolean("removedByUser", false),
             )
         }
     }
 
-    /**
-     * Ids the USER retired — cancel, remove, clear-all. A worker that finds
-     * itself stopped mid-transfer consults this to tell "the user is done with
-     * this download" from "the system reclaimed its execution window": the two
-     * are indistinguishable from inside the transfer loop, and only the first
-     * may throw the downloaded bytes away. The registry row carries the same
-     * answer, but it is written on the registry's IO thread and read on the
-     * worker's with no lock between them; a concurrent set is the happens-before
-     * edge that makes the answer reliable rather than merely likely.
-     */
-    private val userRetired: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // ---------------- State ----------------
 
-    private var registry: MutableList<Entry> = mutableListOf()
-    // Read from arbitrary threads (every list()/snapshot() caller), written
-    // only from the IO executor. Volatile gives us the happens-before edge so
-    // a caller that observes loaded=true is also guaranteed to see the fully
-    // populated registry.
-    @Volatile private var loaded = false
+    /** The registry as of its last change. Never modified once published. */
+    private class Published(val rows: Map<String, Entry>) {
+        val visible: List<Entry> by lazy { rows.values.filter { !it.removedByUser } }
+        val completedByTrack: Map<String, List<Entry>> by lazy {
+            rows.values
+                .filter { it.status == Status.Completed && !it.localUri.isNullOrBlank() }
+                .groupBy { it.trackId }
+        }
+    }
 
-    @Volatile private var persistRunnable: Runnable? = null
-    @Volatile private var notifyRunnable: Runnable? = null
-    private val notifySequence = AtomicLong(0L)
+    @Volatile private var published: Published? = null
 
-    private val progressGate = mutableMapOf<String, ProgressMark>()
-    private data class ProgressMark(var bytes: Long, var ratio: Double)
+    // Everything from here to [stopRequested] belongs to the IO thread.
+    private val rows = LinkedHashMap<String, Entry>()
+    private var dirty = false
+    private var persistPending = false
+    private var notifyPending = false
+    private var notifiedAt = 0L
 
-    fun interface Listener {
-        fun onChanged(entries: List<Entry>)
+    // The registry as listeners last heard it, so a notification carries only
+    // what moved since.
+    private var lastNotified: Map<String, Entry> = emptyMap()
+
+    /** Rows a transfer is working on right now. */
+    private val active = HashSet<String>()
+    private val strikes = HashMap<String, Int>()
+    private val notBefore = HashMap<String, Long>()
+
+    private var queueRunning = false
+    private var queueRequested = false
+    private var queueRanBefore = false
+
+    /** Transfers the user has cancelled or removed, until they wind down. */
+    private val stopRequested: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Nudges a running queue that is waiting for something to do. */
+    internal val wake = Channel<Unit>(Channel.CONFLATED)
+
+    /** Rows added or changed, and ids gone, since the previous notification. */
+    internal data class Change(val upserts: List<Entry>, val removedIds: List<String>)
+
+    internal fun diff(previous: Map<String, Entry>, next: List<Entry>): Change {
+        val nextIds = next.mapTo(HashSet(next.size)) { it.id }
+        return Change(
+            upserts = next.filter { previous[it.id] != it },
+            removedIds = previous.keys.filter { it !in nextIds },
+        )
+    }
+
+    internal fun interface Listener {
+        fun onChanged(change: Change)
     }
     private val listeners = mutableSetOf<Listener>()
 
-    fun init(context: Context) {
-        val appContext = context.applicationContext
-        ioExecutor.execute {
-            ensureLoaded(appContext)
-            // On launch, anything stuck mid-download is now orphaned (the
-            // worker that owned it died with the previous process). Reset it
-            // to queued so the next pump retries — matches the JS owner's
-            // launch behavior.
-            var orphanedAny = false
-            for (i in registry.indices) {
-                val entry = registry[i]
-                if (entry.status == Status.Downloading) {
-                    registry[i] = entry.copy(
-                        status = Status.Queued,
-                        progress = null,
-                        bytesDownloaded = null,
-                    )
-                    orphanedAny = true
-                }
-            }
-            if (orphanedAny) {
-                schedulePersist(appContext)
-                scheduleNotify()
-            }
-            pumpQueueInternal(appContext)
-            resumeWaitingInternal(appContext)
-            // Heal what broke while we were gone, then keep healing on the
-            // clock. Inline rather than as a one-shot work request because we
-            // are already on the IO thread with the registry loaded, and the
-            // launch pass is the one that clears out rows stranded by an older
-            // build — those carry no failure stamp, so they are due at once.
-            try {
-                sweepRecoverableInternal(appContext)
-            } catch (error: Exception) {
-                Log.w(TAG, "launch download sweep failed: ${error.message}")
-            }
-            SamoDownloadRecoveryWorker.schedule(appContext)
-        }
-    }
+    // ---------------- Reading ----------------
 
-    fun enqueue(context: Context, input: Entry): Entry {
-        val appContext = context.applicationContext
-        var resolved = input
-        runOnIo {
-            ensureLoaded(appContext)
-            val existing = registry.firstOrNull { candidate ->
-                candidate.trackId == input.trackId &&
-                    candidate.collection.sourceId == input.collection.sourceId &&
-                    candidate.collection.id == input.collection.id &&
-                    candidate.status in ACTIVE_OR_COMPLETED
-            }
-            if (existing != null) {
-                resolved = existing
-                return@runOnIo
-            }
-            val entry = input.copy(
-                id = input.id.ifBlank { buildEntryId() },
-                status = Status.Queued,
-                enqueuedAt = if (input.enqueuedAt > 0) input.enqueuedAt else System.currentTimeMillis(),
-                canceledByUser = false,
-                failureRecoverable = true,
-                recoveryAttempts = 0,
-                lastFailureAt = null,
-                waitingForSignIn = false,
-            )
-            userRetired.remove(entry.id)
-            registry.add(entry)
-            schedulePersist(appContext)
-            scheduleNotify()
-            resolved = entry
-            scheduleWork(appContext, entry.id)
-        }
-        return resolved
-    }
+    private fun current(context: Context): Published =
+        published ?: callOnIo(context) { published!! }
 
-    fun cancel(context: Context, id: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            // Stamp the row FIRST, then cancel the work. The worker reads this
-            // row to decide whether the stop it just observed was the user
-            // retiring the entry (terminal, throw the partial away) or the
-            // system reclaiming its execution window (resume from the bytes we
-            // have). Cancelling first left that read racing the stamp, and a
-            // cancel misread as a system stop would resurrect the entry.
-            val current = registry[index]
-            if (current.status != Status.Completed) {
-                userRetired.add(id)
-                // The sweep reads this to leave the row alone. Everything else
-                // that lands on Canceled is something going wrong, and going
-                // wrong is exactly what it is supposed to fix.
-                registry[index] = current.copy(
-                    status = Status.Canceled,
-                    progress = null,
-                    canceledByUser = true,
-                    waitingForSignIn = false,
-                )
-                progressGate.remove(id)
-                deletePartialFor(appContext, current)
-                schedulePersist(appContext)
-                scheduleNotify()
-            }
-            WorkManager.getInstance(appContext).cancelUniqueWork(workName(id))
-        }
-    }
-
-    fun remove(context: Context, id: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            val target = registry[index]
-            // Row first, work second — see cancel(). A worker that wakes to find
-            // its entry gone treats the stop as terminal.
-            userRetired.add(id)
-            registry.removeAt(index)
-            progressGate.remove(id)
-            WorkManager.getInstance(appContext).cancelUniqueWork(workName(id))
-            target.localUri?.let { deleteLocalFile(it) }
-            deletePartialFor(appContext, target)
-            schedulePersist(appContext)
-            scheduleNotify()
-        }
-    }
-
-    fun clearAll(context: Context) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val snapshot = registry.toList()
-            val workManager = WorkManager.getInstance(appContext)
-            // Rows first, work second — see cancel().
-            userRetired.addAll(snapshot.map { it.id })
-            registry.clear()
-            progressGate.clear()
-            for (entry in snapshot) {
-                workManager.cancelUniqueWork(workName(entry.id))
-                entry.localUri?.let { deleteLocalFile(it) }
-                deletePartialFor(appContext, entry)
-            }
-            schedulePersist(appContext)
-            scheduleNotify()
-        }
-    }
-
-    fun retry(context: Context, id: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            userRetired.remove(id)
-            // A retry the user asked for resets the backoff outright. They can
-            // see something we can't — the server is back up, the Wi-Fi is
-            // fixed — so making them wait out a ladder the sweep built is both
-            // wrong and infuriating.
-            registry[index] = registry[index].copy(
-                status = Status.Queued,
-                progress = null,
-                errorMessage = null,
-                canceledByUser = false,
-                failureRecoverable = true,
-                recoveryAttempts = 0,
-                lastFailureAt = null,
-                waitingForSignIn = false,
-            )
-            schedulePersist(appContext)
-            scheduleNotify()
-            pumpQueueInternal(appContext)
-            scheduleWork(appContext, id)
-        }
-    }
-
-    /** Re-queue every Failed entry in one shot — the recovery path for a batch
-     *  that 401'd on stale tokens or died to a flaky network. */
-    fun retryAllFailed(context: Context) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            var changed = false
-            for (i in registry.indices) {
-                val entry = registry[i]
-                if (entry.status == Status.Failed) {
-                    userRetired.remove(entry.id)
-                    registry[i] = entry.copy(
-                        status = Status.Queued,
-                        progress = null,
-                        errorMessage = null,
-                        canceledByUser = false,
-                        failureRecoverable = true,
-                        recoveryAttempts = 0,
-                        lastFailureAt = null,
-                    )
-                    changed = true
-                    scheduleWork(appContext, entry.id)
-                }
-            }
-            if (changed) {
-                schedulePersist(appContext)
-                scheduleNotify()
-            }
-        }
-    }
+    fun list(context: Context): List<Entry> = current(context).visible
 
     /**
-     * The device's sessions just changed ([SamoSessionCredentials.onSessionsChanged]).
-     * Rows parked for want of a session go back in the queue the moment their
-     * server has one again. And since every transfer reads the session afresh
-     * when it opens ([SamoDownloadWorker]), a new session is exactly when a
-     * row that broke on a dead token may work again, so the recovery sweep
-     * runs now rather than at its next pass. Same policy, so only the rows
-     * that sweep would take.
+     * Where this song's downloaded file is, or null. Any playlist's or album's
+     * copy will do. A row filed under an older name for the same server counts
+     * too: the track's id is the same.
      */
-    fun resumeWaitingForSignIn(context: Context) {
-        val appContext = context.applicationContext
-        runOnIo {
-            resumeWaitingInternal(appContext)
-            sweepRecoverableInternal(appContext)
-        }
+    fun localUriForTrack(context: Context, trackId: String, sourceId: String): String? {
+        val copies = current(context).completedByTrack[trackId] ?: return null
+        return (copies.filter { it.collection.sourceId == sourceId } + copies)
+            .firstNotNullOfOrNull { entry -> entry.localUri?.takeIf(::mayExist) }
     }
 
-    /**
-     * Parks an entry whose server the device holds no usable session for:
-     * signed out of it ([rejectedCredential] null), or the server refused the
-     * token it holds ([rejectedCredential]). Nothing it could send would
-     * work, so it keeps its place and its bytes and waits for the next
-     * session instead of spending retries on its way to Failed.
-     */
-    internal fun markWaitingForSignIn(context: Context, id: String, rejectedCredential: String?) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            val current = registry[index]
-            // A cancel or remove that landed meanwhile wins outright. Failed is
-            // not terminal here: it is how a transient error hands the row to
-            // WorkManager's own retry, and that retry is what just found no session.
-            if (current.status == Status.Completed || current.status == Status.Canceled) return@runOnIo
-            progressGate.remove(id)
-            // A session may have arrived between the worker's look and this
-            // one, and its resume pass may already have run. Re-check here, on
-            // the registry's own thread, so the row cannot park just after the
-            // only event that would have woken it.
-            val usable = SamoSessionCredentials.resolve(appContext, current.credentialClaim)
-                as? SamoSessionCredentials.Resolution.Usable
-            if (usable != null && usable.credential != rejectedCredential) {
-                registry[index] = current.copy(status = Status.Queued, waitingForSignIn = false)
-                scheduleWork(appContext, id, ExistingWorkPolicy.APPEND_OR_REPLACE)
-            } else {
-                registry[index] = current.copy(
-                    status = Status.Queued,
-                    errorMessage = null,
-                    waitingForSignIn = true,
-                )
-                Log.i(TAG, "waiting for sign-in id=$id")
-            }
-            schedulePersist(appContext)
-            scheduleNotify()
-        }
-    }
+    /** False only when the file is certainly gone. An SD card file is taken at
+     *  its word here; opening it is what tells. */
+    private fun mayExist(uri: String): Boolean = fileAt(uri)?.exists() ?: true
 
-    private fun resumeWaitingInternal(appContext: Context) {
-        ensureLoaded(appContext)
-        val sessions = SamoAuthMirror.sessions(appContext)
-        var resumed = 0
-        for (i in registry.indices) {
-            val entry = registry[i]
-            if (!entry.waitingForSignIn || entry.status != Status.Queued) continue
-            if (SamoSessionCredentials.resolve(entry.credentialClaim, sessions)
-                    !is SamoSessionCredentials.Resolution.Usable
-            ) {
-                continue
-            }
-            registry[i] = entry.copy(waitingForSignIn = false)
-            // Appended rather than kept: the worker that parked this row may
-            // not have finished yet, and KEEP would drop the request behind it.
-            scheduleWork(appContext, entry.id, ExistingWorkPolicy.APPEND_OR_REPLACE)
-            resumed++
-        }
-        if (resumed > 0) {
-            Log.i(TAG, "resumed $resumed download(s) that were waiting for sign-in")
-            schedulePersist(appContext)
-            scheduleNotify()
-        }
-    }
+    private fun fileAt(uri: String): File? =
+        if (uri.startsWith("file://")) android.net.Uri.parse(uri).path?.let(::File) else null
 
-    internal data class SweepResult(
-        val requeued: Int = 0,
-        val deferred: Int = 0,
-        val unrecoverable: Int = 0,
-        val heldBack: Int = 0,
-    )
-
-    /**
-     * Hands every broken-but-fixable download back to the queue. Driven by
-     * [SamoDownloadRecoveryWorker] on a schedule, and once inline at launch.
-     *
-     * This is the retry surface a failed transfer never had. [SamoDownloadWorker]
-     * correctly stops after three strikes — an unbounded backoff inside a job is
-     * how this stack grew zombie downloads — but stopping left the entry parked
-     * behind a button on a screen nobody opens, and the reasons it stopped are
-     * usually gone within the hour. Which rows qualify and when is
-     * [SamoDownloadRecovery]'s call; this performs it under the registry's own
-     * IO thread so it serializes against every other mutation.
-     *
-     * Blocking is deliberate: the only callers are background workers, and the
-     * count they get back is what they log.
-     */
-    internal fun sweepRecoverable(context: Context): SweepResult {
-        val appContext = context.applicationContext
-        val outcome = java.util.concurrent.atomic.AtomicReference(SweepResult())
-        val latch = java.util.concurrent.CountDownLatch(1)
-        ioExecutor.execute {
-            try {
-                outcome.set(sweepRecoverableInternal(appContext))
-            } catch (error: Exception) {
-                Log.w(TAG, "download sweep failed: ${error.message}")
-            } finally {
-                latch.countDown()
-            }
-        }
-        // Bounded, unlike list()'s wait: the persist and notify debouncers sleep
-        // on this same executor, so the queue ahead of us is never instant, and
-        // a worker has a hard execution budget it may not spend on a latch. A
-        // timeout only costs us the counters — the sweep still runs.
-        latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
-        return outcome.get()
-    }
-
-    private fun sweepRecoverableInternal(appContext: Context): SweepResult {
-        ensureLoaded(appContext)
-        val now = System.currentTimeMillis()
-        var deferred = 0
-        var unrecoverable = 0
-        val due = mutableListOf<Int>()
-        for (i in registry.indices) {
-            val entry = registry[i]
-            when (
-                SamoDownloadRecovery.decide(
-                    status = entry.status,
-                    canceledByUser = entry.canceledByUser,
-                    failureRecoverable = entry.failureRecoverable,
-                    recoveryAttempts = entry.recoveryAttempts,
-                    lastFailureAt = entry.lastFailureAt,
-                    now = now,
-                )
-            ) {
-                is SamoDownloadRecovery.Decision.Requeue -> due.add(i)
-                is SamoDownloadRecovery.Decision.Wait -> deferred++
-                is SamoDownloadRecovery.Decision.Unrecoverable -> unrecoverable++
-                is SamoDownloadRecovery.Decision.Settled -> Unit
-            }
-        }
-        if (due.isEmpty()) {
-            return SweepResult(deferred = deferred, unrecoverable = unrecoverable)
-        }
-
-        // Longest-broken first, so the cap delays the rows that broke most
-        // recently rather than the ones that have already waited a day.
-        due.sortBy { registry[it].lastFailureAt ?: 0L }
-        val batch = due.take(MAX_REQUEUES_PER_SWEEP)
-        for (index in batch) {
-            val entry = registry[index]
-            userRetired.remove(entry.id)
-            registry[index] = entry.copy(
-                status = Status.Queued,
-                progress = null,
-                errorMessage = null,
-                // Stamped as of this attempt, not the original break: the next
-                // rung of the ladder is measured from when we last tried, which
-                // is the only thing that says anything about the next try.
-                recoveryAttempts = entry.recoveryAttempts + 1,
-                lastFailureAt = now,
-                waitingForSignIn = false,
-            )
-            scheduleWork(appContext, entry.id)
-        }
-        schedulePersist(appContext)
-        scheduleNotify()
-        Log.i(
-            TAG,
-            "download sweep re-queued ${batch.size} entr${if (batch.size == 1) "y" else "ies"}" +
-                (if (due.size > batch.size) " (${due.size - batch.size} held for the next pass)" else ""),
-        )
-        return SweepResult(
-            requeued = batch.size,
-            deferred = deferred,
-            unrecoverable = unrecoverable,
-            heldBack = due.size - batch.size,
-        )
-    }
-
-    fun setPlaybackThrottle(active: Boolean) {
-        throttleBytesPerSecond = if (active) PLAYBACK_DOWNLOAD_THROTTLE_BYTES_PER_SECOND else 0L
-    }
-
-    fun currentThrottleBytesPerSecond(): Long = throttleBytesPerSecond
-
-    fun list(context: Context): List<Entry> {
-        val appContext = context.applicationContext
-        // Wait synchronously for a single tick of the IO executor so the first
-        // caller (often the JS subscriber on mount) gets a real snapshot
-        // instead of an empty list.
-        if (!loaded) {
-            val latch = java.util.concurrent.CountDownLatch(1)
-            ioExecutor.execute {
-                ensureLoaded(appContext)
-                latch.countDown()
-            }
-            latch.await()
-        }
-        return synchronized(registry) { registry.toList() }
-    }
-
-    fun snapshot(): List<Entry> = synchronized(registry) { registry.toList() }
-
-    fun subscribe(listener: Listener): () -> Unit {
+    /** Changes only. A new listener reads [list] for its starting point, after
+     *  subscribing, so nothing can fall between the two. */
+    internal fun subscribe(listener: Listener): () -> Unit {
         synchronized(listeners) { listeners.add(listener) }
-        listener.onChanged(snapshot())
         return {
             synchronized(listeners) { listeners.remove(listener) }
         }
@@ -776,421 +402,695 @@ internal object SamoDownloads {
         return array
     }
 
-    fun localUriForTrack(context: Context, trackId: String, sourceId: String): String? {
-        return list(context.applicationContext).firstOrNull { entry ->
-            entry.trackId == trackId &&
-                entry.collection.sourceId == sourceId &&
-                entry.status == Status.Completed &&
-                !entry.localUri.isNullOrBlank()
-        }?.localUri
+    // ---------------- What the user asks for ----------------
+
+    fun init(context: Context) {
+        runOnIo(context) { app ->
+            refile(app)
+            refetchMissing(app)
+            topUpInternal(app)
+            sweepInternal()
+            requestQueue(app, now = true)
+        }
+        SamoDownloadRecoveryWorker.schedule(context.applicationContext)
     }
 
-    // ---------------- Worker callbacks (entry lifecycle) ----------------
+    /** Queues [inputs] together, in this order. Returns the rows as they now
+     *  stand: for a song already downloaded or on its way, the one it has. */
+    fun enqueue(context: Context, inputs: List<Entry>): List<Entry> = callOnIo(context) { app ->
+        val bySlot = rows.values.groupBy { it.slot }.toMutableMap()
+        val resolved = inputs.map { input ->
+            enqueueInternal(input, bySlot[input.slot].orEmpty()).also { bySlot[it.slot] = listOf(it) }
+        }
+        requestQueue(app)
+        resolved
+    }
 
-    internal fun beginTransfer(context: Context, id: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            registry[index] = registry[index].copy(
-                status = Status.Downloading,
-                errorMessage = null,
+    private fun enqueueInternal(input: Entry, inSlot: List<Entry>): Entry {
+        inSlot.firstOrNull { it.status in ACTIVE_OR_COMPLETED && !it.removedByUser }?.let { existing ->
+            if (!existing.automatic || existing.status != Status.Queued) return existing
+            // Asked for by hand now, so it no longer waits its turn or for Wi-Fi.
+            return existing.copy(automatic = false).also { put(it) }
+        }
+        // What is left of an earlier try at the same song.
+        inSlot.forEach { rows.remove(it.id) }
+        val entry = input.copy(
+            id = input.id.ifBlank { buildEntryId() },
+            status = Status.Queued,
+            enqueuedAt = if (input.enqueuedAt > 0) input.enqueuedAt else System.currentTimeMillis(),
+        )
+        put(entry)
+        return entry
+    }
+
+    fun cancel(context: Context, id: String) = runOnIo(context) { app ->
+        val entry = rows[id]?.takeIf { it.status != Status.Completed } ?: return@runOnIo
+        stopTransfer(id)
+        put(
+            entry.copy(
+                status = Status.Canceled,
+                progress = null,
+                canceledByUser = true,
                 waitingForSignIn = false,
+            ),
+        )
+        deletePartialFor(app, entry)
+    }
+
+    fun remove(context: Context, id: String) = runOnIo(context) { app ->
+        val entry = rows[id] ?: return@runOnIo
+        stopTransfer(id)
+        dropFiles(app, entry)
+        val playlist = rows.values.filter {
+            it.collection.type == PLAYLIST &&
+                it.collection.id == entry.collection.id &&
+                it.collection.sourceId == entry.collection.sourceId
+        }
+        when {
+            entry.collection.type == PLAYLIST && playlist.any { it.id != id && !it.removedByUser } ->
+                put(
+                    entry.copy(
+                        status = Status.Canceled,
+                        localUri = null,
+                        bytesDownloaded = null,
+                        progress = null,
+                        canceledByUser = true,
+                        removedByUser = true,
+                    ),
+                )
+            // The last song of the playlist: it is not a downloaded playlist any
+            // more, and there is nothing left to remember about it.
+            entry.collection.type == PLAYLIST -> playlist.forEach { rows.remove(it.id) }
+            else -> rows.remove(id)
+        }
+        changed()
+    }
+
+    fun clearAll(context: Context) = runOnIo(context) { app ->
+        val all = rows.values.toList()
+        active.forEach(::stopTransfer)
+        rows.clear()
+        all.forEach { dropFiles(app, it) }
+        changed()
+    }
+
+    fun retry(context: Context, id: String) = runOnIo(context) { app ->
+        rows[id]?.let { put(it.requeued()) }
+        requestQueue(app, now = true)
+    }
+
+    fun retryAllFailed(context: Context) = runOnIo(context) { app ->
+        rows.values.filter { it.status == Status.Failed }.forEach { put(it.requeued()) }
+        requestQueue(app, now = true)
+    }
+
+    /** Back in the queue with a clean slate, as after a tap on Retry. */
+    private fun Entry.requeued(): Entry {
+        strikes.remove(id)
+        notBefore.remove(id)
+        return copy(
+            status = Status.Queued,
+            progress = null,
+            errorMessage = null,
+            canceledByUser = false,
+            failureRecoverable = true,
+            recoveryAttempts = 0,
+            lastFailureAt = null,
+            waitingForSignIn = false,
+        )
+    }
+
+    // ---------------- Keeping the promises ----------------
+
+    /** The network or the server may be back: do not wait out a retry timer. */
+    fun resume(context: Context) = runOnIo(context) { app ->
+        notBefore.clear()
+        requestQueue(app, now = true)
+    }
+
+    /** The device's sessions changed ([SamoSessionCredentials.onSessionsChanged]):
+     *  rows parked for want of one go back in the queue, and so do those that
+     *  broke on a dead token. */
+    fun resumeWaitingForSignIn(context: Context) = runOnIo(context) { app ->
+        val sessions = SamoAuthMirror.sessions(app)
+        rows.values
+            .filter { it.waitingForSignIn && it.status == Status.Queued }
+            .filter {
+                val session = SamoSessionCredentials.resolve(it.credentialClaim, sessions)
+                session is SamoSessionCredentials.Resolution.Usable
+            }
+            .forEach { put(it.copy(waitingForSignIn = false)) }
+        refile(app)
+        sweepInternal()
+        topUpInternal(app)
+        requestQueue(app)
+    }
+
+    /** Puts failed downloads whose time has come back in the queue
+     *  ([SamoDownloadRecovery] says which). Returns how many. */
+    internal fun sweepRecoverable(context: Context): Int = callOnIo(context) { app ->
+        sweepInternal().also { requestQueue(app) }
+    }
+
+    private fun sweepInternal(): Int {
+        val now = System.currentTimeMillis()
+        val due = rows.values.filter { entry ->
+            SamoDownloadRecovery.decide(
+                status = entry.status,
+                canceledByUser = entry.canceledByUser,
+                failureRecoverable = entry.failureRecoverable,
+                recoveryAttempts = entry.recoveryAttempts,
+                lastFailureAt = entry.lastFailureAt,
+                now = now,
+            ) is SamoDownloadRecovery.Decision.Requeue
+        }
+        for (entry in due) {
+            put(
+                entry.requeued().copy(
+                    // Stamped as of this attempt: the next wait is measured from
+                    // when we last tried.
+                    recoveryAttempts = entry.recoveryAttempts + 1,
+                    lastFailureAt = now,
+                ),
             )
-            val active = registry.count { it.status == Status.Downloading }
-            Log.i(TAG, "transfer start id=$id active=$active")
-            schedulePersist(appContext)
-            scheduleNotify()
+        }
+        return due.size
+    }
+
+    /**
+     * Queues the songs each downloaded playlist has in the library but not
+     * here: added since, or lost. Albums are left alone, because downloading a
+     * single song files it under its album.
+     */
+    fun topUpPlaylists(context: Context) = runOnIo(context) { app ->
+        if (topUpInternal(app) > 0) requestQueue(app)
+    }
+
+    private fun topUpInternal(app: Context): Int {
+        val playlists = rows.values
+            .filter { it.collection.type == PLAYLIST }
+            .groupBy { it.collection.sourceId to it.collection.id }
+        var added = 0
+        for (held in playlists.values) {
+            val known = held.firstOrNull { !it.removedByUser } ?: continue
+            val connection = SamoSessionCredentials.connectionFor(app, known.credentialClaim) ?: continue
+            val missing = missingSongs(
+                held,
+                SamoCatalogDb.playlistSongs(app, connection.key, known.collection.id),
+            )
+            for (song in missing) {
+                val entry = Entry(
+                    id = buildEntryId(),
+                    trackId = song.id,
+                    title = song.title,
+                    trackSubtitle = song.artist,
+                    sourceUrl = SamoNativeStreamUrl.buildMusicTrackStreamUrl(connection.url, song.id, ""),
+                    collection = known.collection,
+                    status = Status.Queued,
+                    enqueuedAt = System.currentTimeMillis(),
+                    serverUrl = connection.url,
+                    serverBearer = connection.credential,
+                    automatic = true,
+                )
+                put(entry)
+                added++
+            }
+        }
+        if (added > 0) Log.i(TAG, "queued $added song(s) missing from downloaded playlists")
+        return added
+    }
+
+    /** A song that has a row of any kind is not missing: it is downloaded, on
+     *  its way, being retried, or the user took it out. */
+    internal fun missingSongs(
+        held: List<Entry>,
+        songs: List<SamoCatalogDb.Song>,
+    ): List<SamoCatalogDb.Song> {
+        val known = held.mapTo(HashSet()) { it.trackId }
+        return songs.filter { known.add(it.id) }
+    }
+
+    /**
+     * A server used to be filed under its address and is now filed under its
+     * identity. What was downloaded before that was looked for under the new
+     * name, not found, and streamed.
+     */
+    private fun refile(app: Context) {
+        val sessions = SamoAuthMirror.loadSamo(app)
+        val moves = refiled(rows.values.toList()) { entry ->
+            SamoSessionCredentials.match(entry.credentialClaim, sessions)?.key
+        }
+        moves.dropped.forEach { entry ->
+            rows.remove(entry.id)
+            dropFiles(app, entry)
+        }
+        moves.moved.forEach(::put)
+        if (moves.moved.isNotEmpty()) Log.i(TAG, "refiled ${moves.moved.size} download(s) under their server's name")
+    }
+
+    internal data class Refiled(val moved: List<Entry>, val dropped: List<Entry>)
+
+    /** The rows whose server goes by another key now, and the ones that turn out
+     *  to be the same download twice. */
+    internal fun refiled(entries: List<Entry>, keyOf: (Entry) -> String?): Refiled {
+        val (stale, settled) = entries.partition { entry ->
+            keyOf(entry).let { it != null && it != entry.collection.sourceId }
+        }
+        val bySlot = settled.associateByTo(HashMap()) { it.slot }
+        val moved = ArrayList<Entry>()
+        val dropped = ArrayList<Entry>()
+        for (entry in stale) {
+            val next = entry.copy(collection = entry.collection.copy(sourceId = keyOf(entry)!!))
+            val twin = bySlot[next.slot]
+            if (twin != null && (twin.status == Status.Completed || next.status != Status.Completed)) {
+                dropped.add(entry)
+                continue
+            }
+            if (twin != null && !moved.remove(twin)) dropped.add(twin)
+            bySlot[next.slot] = next
+            moved.add(next)
+        }
+        return Refiled(moved, dropped)
+    }
+
+    private fun refetchMissing(app: Context) {
+        val gone = rows.values.filter { entry ->
+            entry.status == Status.Completed && (entry.localUri == null || !mayExist(entry.localUri))
+        }
+        gone.forEach { put(it.lostItsFile()) }
+        if (gone.isNotEmpty()) Log.w(TAG, "${gone.size} downloaded file(s) are gone; fetching them again")
+    }
+
+    private fun Entry.lostItsFile(): Entry =
+        requeued().copy(localUri = null, bytesDownloaded = null, completedAt = null, automatic = true)
+
+    /** This download with its song at [uri]. Null for one that is not to have a
+     *  file, or whose transfer is under way and will bring its own. */
+    internal fun Entry.foundAt(uri: String, now: Long): Entry? = when (status) {
+        Status.Completed -> copy(localUri = uri)
+        Status.Queued, Status.Failed -> requeued().copy(
+            status = Status.Completed,
+            localUri = uri,
+            progress = 1.0,
+            bytesDownloaded = totalBytes,
+            completedAt = now,
+            automatic = false,
+        )
+        else -> null
+    }
+
+    /** The player could not open [localUri]. */
+    fun reportMissingFile(context: Context, localUri: String) = runOnIo(context) { app ->
+        if (mayExist(localUri)) return@runOnIo
+        rows.values.filter { it.localUri == localUri }.forEach { put(it.lostItsFile()) }
+        requestQueue(app)
+    }
+
+    /**
+     * What JS found by listing the storage folder: rows whose file is not there
+     * ([missingIds]), rows with a whole copy under another name or that were
+     * waiting to download a song the folder has ([moved], by id),
+     * and files whose rows were lost, as after a reinstall.
+     */
+    fun reconcile(
+        context: Context,
+        missingIds: List<String>,
+        moved: Map<String, String>,
+        recovered: List<Entry>,
+    ) =
+        runOnIo(context) { app ->
+            for ((id, localUri) in moved) {
+                val entry = rows[id] ?: continue
+                val found = entry.foundAt(localUri, System.currentTimeMillis()) ?: continue
+                put(found)
+                if (entry.status == Status.Completed) dropFiles(app, entry) else deletePartialFor(app, entry)
+            }
+            missingIds.mapNotNull(rows::get)
+                .filter { it.status == Status.Completed }
+                .forEach { put(it.lostItsFile()) }
+            val taken = rows.values.mapTo(HashSet()) { it.slot }
+            recovered.filter { it.id !in rows && taken.add(it.slot) }.forEach(::put)
+            topUpInternal(app)
+            requestQueue(app)
+        }
+
+    /** JS moved a finished file to the SD card. Every playlist that shares the
+     *  file follows it. */
+    fun patchLocalUri(context: Context, id: String, localUri: String) = runOnIo(context) {
+        val old = rows[id]?.localUri ?: return@runOnIo
+        rows.values.filter { it.localUri == old }.forEach { put(it.copy(localUri = localUri)) }
+    }
+
+    // ---------------- The queue, as its worker sees it ----------------
+
+    internal sealed interface Next {
+        data class Transfer(val entry: Entry) : Next
+        /** Nothing to start yet. Ask again after this long, or on [wake]. */
+        data class Wait(val ms: Long) : Next
+        object Nothing : Next
+    }
+
+    /** How a transfer ended. */
+    internal sealed interface Outcome {
+        data class Done(val localUri: String, val bytes: Long) : Outcome
+        /** The user cancelled or removed it; the row already says so. */
+        object Retired : Outcome
+        /** Not its fault: the system stopped the job, the link dropped or the
+         *  server is away. Goes on from where it was. */
+        data class Interrupted(val bytes: Long, val total: Long?) : Outcome
+        /** Signed out of its server, or the server refused the token we hold. */
+        data class NoSession(val rejectedCredential: String?) : Outcome
+        /** The server answered, badly. May work in a moment. */
+        data class Stumbled(val message: String) : Outcome
+        /** [recoverable] false: the server says the file is not there. */
+        data class Failed(val message: String, val recoverable: Boolean) : Outcome
+    }
+
+    /** False when the queue is already being worked on. */
+    internal fun startQueue(context: Context): Boolean = callOnIo(context) {
+        queueRequested = false
+        queueRanBefore = true
+        if (queueRunning) return@callOnIo false
+        queueRunning = true
+        true
+    }
+
+    /** [willRestart]: WorkManager runs this job again by itself. */
+    internal fun endQueue(context: Context, willRestart: Boolean) = runOnIo(context) { app ->
+        queueRunning = false
+        queueRequested = willRestart
+        if (!willRestart) requestQueue(app)
+    }
+
+    internal fun nextTransfer(context: Context): Next = callOnIo(context) { app ->
+        val now = SystemClock.elapsedRealtime()
+        val metered = SamoNetworkMonitor.isMetered(app)
+        val ready = rows.values.filter { it.isReady(metered) && it.id !in active }
+        val next = ready
+            .filter { (notBefore[it.id] ?: 0L) <= now }
+            .minWithOrNull(compareBy({ it.automatic }, { it.enqueuedAt }))
+        when {
+            next != null -> {
+                active.add(next.id)
+                put(next.copy(status = Status.Downloading, errorMessage = null))
+                Next.Transfer(rows.getValue(next.id))
+            }
+            ready.isNotEmpty() ->
+                Next.Wait(ready.minOf { notBefore[it.id] ?: 0L } - now)
+            active.isNotEmpty() -> Next.Wait(5_000)
+            else -> Next.Nothing
         }
     }
 
-    internal fun reportProgress(context: Context, id: String, written: Long, total: Long?) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            val ratio = if (total != null && total > 0) written.toDouble() / total else 0.0
-            val mark = progressGate.getOrPut(id) { ProgressMark(0L, 0.0) }
-            val bytesDelta = written - mark.bytes
-            val ratioDelta = kotlin.math.abs(ratio - mark.ratio)
-            val isComplete = total != null && total > 0 && written >= total
-            if (!isComplete && bytesDelta < PROGRESS_BYTES_THRESHOLD && ratioDelta < PROGRESS_RATIO_THRESHOLD) {
+    private fun Entry.isReady(metered: Boolean): Boolean =
+        status == Status.Queued && !waitingForSignIn && !(automatic && metered)
+
+    /** True once the user has cancelled or removed what a transfer is fetching. */
+    internal fun isRetired(id: String): Boolean = id in stopRequested
+
+    internal fun reportProgress(context: Context, id: String, written: Long, total: Long?) =
+        runOnIo(context) {
+            val entry = rows[id]?.takeIf { it.status == Status.Downloading } ?: return@runOnIo
+            rows[id] = entry.copy(
+                bytesDownloaded = written,
+                totalBytes = total ?: entry.totalBytes,
+                progress = total?.let { written.toDouble() / it },
+            )
+            // Not worth a write to disk; the next change of status is.
+            dirty = true
+            scheduleNotify()
+        }
+
+    /** Another finished download of the same song, for a second playlist to share. */
+    internal fun sharedCopy(context: Context, entry: Entry): Entry? =
+        current(context).completedByTrack[entry.trackId]?.firstOrNull {
+            it.id != entry.id &&
+                it.collection.sourceId == entry.collection.sourceId &&
+                it.localUri != null && mayExist(it.localUri)
+        }
+
+    internal fun finishTransfer(context: Context, id: String, outcome: Outcome) =
+        runOnIo(context) { app ->
+            active.remove(id)
+            val retired = stopRequested.remove(id)
+            // A cancel or a remove that landed meanwhile wins outright.
+            val entry = rows[id]?.takeIf { it.status == Status.Downloading && !retired }
+            if (entry == null) {
+                requestQueue(app)
                 return@runOnIo
             }
-            mark.bytes = written
-            mark.ratio = ratio
-            registry[index] = registry[index].copy(
-                status = Status.Downloading,
-                bytesDownloaded = written,
-                totalBytes = if (total != null && total > 0) total else registry[index].totalBytes,
-                progress = if (total != null && total > 0) ratio else null,
-            )
-            // Progress is in-memory only — the JS owner used to skip disk
-            // writes on progress ticks for the same reason: a 50/sec progress
-            // callback would otherwise serialize the whole registry on every
-            // packet. Status transitions ARE persisted.
-            scheduleNotify()
-        }
-    }
-
-    internal fun markCompleted(
-        context: Context,
-        id: String,
-        localUri: String,
-        bytesWritten: Long,
-        totalBytes: Long,
-    ) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            val total = if (totalBytes > 0) totalBytes else bytesWritten
-            registry[index] = registry[index].copy(
-                status = Status.Completed,
-                bytesDownloaded = bytesWritten,
-                totalBytes = total,
-                progress = 1.0,
-                localUri = localUri,
-                completedAt = System.currentTimeMillis(),
-                errorMessage = null,
-                // It worked. Whatever it took to get here must not be charged
-                // against the next time this row breaks.
-                failureRecoverable = true,
-                recoveryAttempts = 0,
-                lastFailureAt = null,
-                waitingForSignIn = false,
-            )
-            progressGate.remove(id)
-            schedulePersist(appContext)
-            scheduleNotify()
-            pumpQueueInternal(appContext)
-        }
-    }
-
-    /**
-     * @param recoverable false only when the transfer proved this can never
-     *   succeed by being repeated (the 4xx answers that are the server saying
-     *   the resource is not there). Those keep their Retry button and are left
-     *   out of the automatic sweep; everything else — a dropped connection, a
-     *   sleeping server, a 5xx — is exactly what the sweep is for.
-     */
-    internal fun markFailed(context: Context, id: String, message: String, recoverable: Boolean = true) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            registry[index] = registry[index].copy(
-                status = Status.Failed,
-                errorMessage = message,
-                failureRecoverable = recoverable,
-                lastFailureAt = System.currentTimeMillis(),
-                waitingForSignIn = false,
-            )
-            progressGate.remove(id)
-            schedulePersist(appContext)
-            scheduleNotify()
-            pumpQueueInternal(appContext)
-        }
-    }
-
-    internal fun markCanceled(context: Context, id: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            if (registry[index].status != Status.Completed) {
-                // Reached only when the worker found the stop it observed was
-                // the user's — cancel/remove both stamp the row before they
-                // cancel the work, and a system stop routes to markInterrupted.
-                registry[index] = registry[index].copy(
-                    status = Status.Canceled,
-                    progress = null,
-                    canceledByUser = true,
-                    waitingForSignIn = false,
+            when (outcome) {
+                is Outcome.Retired -> put(entry.copy(status = Status.Queued))
+                is Outcome.Done -> put(
+                    entry.requeued().copy(
+                        status = Status.Completed,
+                        bytesDownloaded = outcome.bytes,
+                        totalBytes = outcome.bytes,
+                        progress = 1.0,
+                        localUri = outcome.localUri,
+                        completedAt = System.currentTimeMillis(),
+                        automatic = false,
+                    ),
                 )
-                deletePartialFor(appContext, registry[index])
-                schedulePersist(appContext)
-                scheduleNotify()
+                is Outcome.Interrupted -> put(
+                    entry.copy(
+                        status = Status.Queued,
+                        bytesDownloaded = outcome.bytes,
+                        totalBytes = outcome.total ?: entry.totalBytes,
+                    ),
+                )
+                is Outcome.NoSession -> {
+                    // A session may have arrived since the worker looked, and its
+                    // resume pass may have run already. Look again here, so the
+                    // row cannot park just after the event that would wake it.
+                    val session = SamoSessionCredentials.resolve(app, entry.credentialClaim)
+                        as? SamoSessionCredentials.Resolution.Usable
+                    val waits = session == null || session.credential == outcome.rejectedCredential
+                    put(entry.copy(status = Status.Queued, waitingForSignIn = waits))
+                }
+                is Outcome.Stumbled -> {
+                    val count = (strikes[id] ?: 0) + 1
+                    if (count >= MAX_STRIKES) {
+                        put(entry.failed(outcome.message, recoverable = true))
+                    } else {
+                        strikes[id] = count
+                        notBefore[id] = SystemClock.elapsedRealtime() + STRIKE_DELAY_MS * count
+                        put(entry.copy(status = Status.Queued))
+                    }
+                }
+                is Outcome.Failed -> put(entry.failed(outcome.message, outcome.recoverable))
             }
-            progressGate.remove(id)
-            pumpQueueInternal(appContext)
+            requestQueue(app)
         }
+
+    private fun Entry.failed(message: String, recoverable: Boolean): Entry {
+        strikes.remove(id)
+        return copy(
+            status = Status.Failed,
+            errorMessage = message,
+            failureRecoverable = recoverable,
+            lastFailureAt = System.currentTimeMillis(),
+        )
     }
 
-    /**
-     * Hands a stopped-but-not-canceled transfer back to the queue with its
-     * resume point intact.
-     *
-     * Every worker runs inside a JobScheduler job, and JobScheduler stops a job
-     * after roughly ten minutes regardless of what it is doing. Nothing about
-     * that stop is a failure and nothing about it is the user's doing, so the
-     * entry must keep both its `.part` file and its byte count and simply pick
-     * up where it left off — the only way a download bigger than one execution
-     * window ever completes. Unlike routine progress ticks this DOES hit disk:
-     * the resume point has to outlive the process, not just the worker.
-     */
-    internal fun markInterrupted(context: Context, id: String, written: Long, total: Long?) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            val current = registry[index]
-            // A cancel that landed while the worker was unwinding wins outright.
-            // Never resurrect a row the user just retired.
-            if (current.status != Status.Downloading) return@runOnIo
-            val resolvedTotal = total?.takeIf { it > 0 } ?: current.totalBytes
-            registry[index] = current.copy(
-                status = Status.Queued,
-                bytesDownloaded = written,
-                totalBytes = resolvedTotal,
-                progress = if (resolvedTotal != null && resolvedTotal > 0) {
-                    written.toDouble() / resolvedTotal
-                } else {
-                    current.progress
-                },
-                errorMessage = null,
+    /** On the IO thread: make sure somebody is working on the queue. [now]
+     *  also cuts short a retry WorkManager is waiting out. */
+    private fun requestQueue(app: Context, now: Boolean = false) {
+        if (rows.values.none { it.isReady(metered = false) }) return
+        if (queueRunning) {
+            wake.trySend(Unit)
+            return
+        }
+        val metered = SamoNetworkMonitor.isMetered(app)
+        if (rows.values.none { it.isReady(metered) }) {
+            // Only our own errands left, and the link is paid by the byte.
+            WorkManager.getInstance(app).enqueueUniqueWork(
+                QUEUE_WORK_WIFI,
+                ExistingWorkPolicy.KEEP,
+                queueRequest(NetworkType.UNMETERED),
             )
-            progressGate.remove(id)
-            Log.i(TAG, "transfer interrupted id=$id resumeAt=$written total=${resolvedTotal ?: -1}")
-            schedulePersist(appContext)
-            scheduleNotify()
-            // WorkManager reschedules an interrupted worker on its own; this is
-            // the belt for the paths where it doesn't (a retry the system
-            // dropped), and is a no-op while a work request already exists.
-            pumpQueueInternal(appContext)
+            return
         }
+        if (queueRequested && !now) return
+        queueRequested = true
+        // A job that has just run dry still counts as running to WorkManager for
+        // a moment, and KEEP would drop this request behind it.
+        val policy = if (queueRanBefore && !now) {
+            ExistingWorkPolicy.APPEND_OR_REPLACE
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+        WorkManager.getInstance(app)
+            .enqueueUniqueWork(QUEUE_WORK, policy, queueRequest(NetworkType.CONNECTED))
     }
 
-    /** See [userRetired]. True when the user retired this entry, so a stopped
-     *  worker must treat its interruption as terminal. */
-    internal fun isUserRetired(id: String): Boolean = userRetired.contains(id)
+    private fun queueRequest(network: NetworkType) =
+        OneTimeWorkRequestBuilder<SamoDownloadWorker>()
+            .setInputData(
+                workDataOf(SamoDownloadWorker.WIFI_ONLY to (network == NetworkType.UNMETERED)),
+            )
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
 
-    internal fun findById(id: String): Entry? =
-        synchronized(registry) { registry.firstOrNull { it.id == id } }
-
-    /**
-     * Updates the on-disk URI for a completed entry. Used by the JS shim
-     * after a successful SAF copy moves the file off internal storage onto
-     * the user's SD card — the registry still has to point at the new
-     * `content://` URI so playback resolves the local file.
-     */
-    fun patchLocalUri(context: Context, id: String, localUri: String) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            val index = registry.indexOfFirst { it.id == id }
-            if (index < 0) return@runOnIo
-            registry[index] = registry[index].copy(localUri = localUri)
-            schedulePersist(appContext)
-            scheduleNotify()
-        }
-    }
-
-    /**
-     * Replaces the entire registry with the supplied entries. Only used by
-     * the JS-side SAF discovery pass that scans the SD card for orphaned
-     * .audio files after a reinstall, since that logic still lives in JS
-     * (the SAF permission flow is JS-driven). Native won't reconcile on its
-     * own — there's nothing to reconcile against unless someone tells it
-     * what's on the SAF tree.
-     */
-    fun replaceAll(context: Context, entries: List<Entry>) {
-        val appContext = context.applicationContext
-        runOnIo {
-            ensureLoaded(appContext)
-            registry.clear()
-            registry.addAll(entries)
-            schedulePersist(appContext)
-            scheduleNotify()
-            pumpQueueInternal(appContext)
-        }
-    }
+    // ---------------- Files ----------------
 
     internal fun localFileForEntry(context: Context, entry: Entry): File {
-        val root = downloadsRoot(context.applicationContext)
         val collectionDir = File(
-            File(root, sanitizeForPath(entry.collection.sourceId)),
+            File(downloadsRoot(context), sanitizeForPath(entry.collection.sourceId)),
             sanitizeForPath(entry.collection.id),
         )
         collectionDir.mkdirs()
         return File(collectionDir, sanitizeForPath(entry.trackId) + ".audio")
     }
 
-    fun downloadsRootUri(context: Context): String {
-        val root = downloadsRoot(context.applicationContext)
-        return "file://${root.absolutePath}/"
-    }
+    internal fun partialFileForEntry(context: Context, entry: Entry): File =
+        File(localFileForEntry(context, entry).path + ".part")
 
-    // ---------------- Internals ----------------
-
-    private fun runOnIo(block: () -> Unit) {
-        ioExecutor.execute {
-            try {
-                block()
-            } catch (error: Exception) {
-                Log.w(TAG, "registry mutation failed", error)
-            }
-        }
-    }
-
-    private fun ensureLoaded(context: Context) {
-        if (loaded) return
-        val file = registryFile(context)
-        if (file.exists()) {
-            try {
-                val raw = file.readText(Charsets.UTF_8)
-                val array = JSONArray(raw)
-                val parsed = mutableListOf<Entry>()
-                for (i in 0 until array.length()) {
-                    val obj = array.optJSONObject(i) ?: continue
-                    runCatching { parsed.add(Entry.fromJson(obj)) }
-                        .onFailure { Log.w(TAG, "skipping malformed entry: ${it.message}") }
-                }
-                registry = parsed
-            } catch (error: Exception) {
-                Log.w(TAG, "could not load registry: ${error.message}")
-                registry = mutableListOf()
-            }
-        }
-        loaded = true
-    }
-
-    private fun schedulePersist(context: Context) {
-        val appContext = context.applicationContext
-        if (persistRunnable != null) return
-        val runnable = Runnable {
-            persistRunnable = null
-            try {
-                val snapshot = JSONArray()
-                for (entry in registry) {
-                    snapshot.put(entry.toJson())
-                }
-                val file = registryFile(appContext)
-                file.parentFile?.mkdirs()
-                file.writeText(snapshot.toString(), Charsets.UTF_8)
-            } catch (error: Exception) {
-                Log.w(TAG, "could not persist registry", error)
-            }
-        }
-        persistRunnable = runnable
-        // Re-post onto the same executor with a small debounce so a burst of
-        // mutations (enqueueing a whole album) coalesces into a single write.
-        ioExecutor.execute {
-            Thread.sleep(REGISTRY_PERSIST_DEBOUNCE_MS)
-            ioExecutor.execute(runnable)
-        }
-    }
-
-    private fun scheduleNotify() {
-        if (notifyRunnable != null) return
-        val seq = notifySequence.incrementAndGet()
-        val runnable = Runnable {
-            // If a later scheduleNotify already won, drop this one — the
-            // newer fan-out picks up the same final state.
-            if (seq != notifySequence.get()) return@Runnable
-            notifyRunnable = null
-            val snapshot = synchronized(registry) { registry.toList() }
-            val current = synchronized(listeners) { listeners.toList() }
-            for (listener in current) {
-                try {
-                    listener.onChanged(snapshot)
-                } catch (error: Exception) {
-                    Log.w(TAG, "listener failed", error)
-                }
-            }
-        }
-        notifyRunnable = runnable
-        ioExecutor.execute {
-            Thread.sleep(LISTENER_NOTIFY_THROTTLE_MS)
-            ioExecutor.execute(runnable)
-        }
-    }
-
-    private fun pumpQueueInternal(context: Context) {
-        val appContext = context.applicationContext
-        // The workers themselves keep the foreground service alive, and
-        // WorkManager handles the actual serial scheduling via the unique
-        // work name shared per entry. All we need here is to make sure every
-        // queued entry has a work request pending.
-        for (entry in registry) {
-            // A parked row would only resolve to no session again and park
-            // itself again; the next session for its server wakes it.
-            if (entry.status == Status.Queued && !entry.waitingForSignIn) {
-                scheduleWork(appContext, entry.id)
-            }
-        }
-    }
-
-    private fun scheduleWork(
-        context: Context,
-        id: String,
-        policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
-    ) {
-        val appContext = context.applicationContext
-        val request = OneTimeWorkRequestBuilder<SamoDownloadWorker>()
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build(),
-            )
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, java.util.concurrent.TimeUnit.SECONDS)
-            .setInputData(
-                Data.Builder()
-                    .putString(SamoDownloadWorker.KEY_ENTRY_ID, id)
-                    .build(),
-            )
-            .build()
-        WorkManager.getInstance(appContext).enqueueUniqueWork(
-            workName(id),
-            policy,
-            request,
-        )
-    }
-
-    private fun workName(id: String): String = WORK_NAME_PREFIX + id
-
-    private fun buildEntryId(): String =
-        "dl-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}"
-
-    private fun registryFile(context: Context): File =
-        File(context.filesDir, REGISTRY_FILE)
+    fun downloadsRootUri(context: Context): String =
+        "file://${downloadsRoot(context).absolutePath}/"
 
     private fun downloadsRoot(context: Context): File =
         File(context.filesDir, "samo-downloads").also { it.mkdirs() }
 
-    /** Drops the resumable `.part` scratch file for an entry. Terminal paths
-     *  only — an interrupted transfer's partial is exactly what lets it
-     *  finish. */
     private fun deletePartialFor(context: Context, entry: Entry) {
-        try {
-            val partial = File(localFileForEntry(context, entry).absolutePath + ".part")
-            if (partial.exists()) partial.delete()
-        } catch (error: Exception) {
-            Log.w(TAG, "could not delete partial: ${error.message}")
-        }
+        partialFileForEntry(context, entry).delete()
     }
 
-    private fun deleteLocalFile(uri: String) {
-        if (uri.isBlank()) return
+    /** Deletes what [entry] holds, unless another playlist plays from the same
+     *  file. SD card files are JS's to delete. */
+    private fun dropFiles(context: Context, entry: Entry) {
+        deletePartialFor(context, entry)
+        val uri = entry.localUri ?: return
+        if (rows.values.none { it.id != entry.id && it.localUri == uri }) fileAt(uri)?.delete()
+    }
+
+    // ---------------- Internals ----------------
+
+    /** On the IO thread. */
+    private fun put(entry: Entry) {
+        rows[entry.id] = entry
+        changed()
+    }
+
+    private fun changed() {
+        dirty = true
+        schedulePersist()
+        scheduleNotify()
+    }
+
+    private fun stopTransfer(id: String) {
+        if (id in active) stopRequested.add(id)
+    }
+
+    private fun <T> task(context: Context, block: (Context) -> T): () -> T = {
+        val app = context.applicationContext
+        ensureLoaded(app)
         try {
-            if (uri.startsWith("file://")) {
-                val file = File(uri.removePrefix("file://"))
-                if (file.exists()) file.delete()
+            block(app)
+        } finally {
+            if (dirty) {
+                dirty = false
+                published = Published(LinkedHashMap(rows))
             }
-            // SAF (content://) URIs are not deleted here — the JS shim still
-            // owns SAF cleanup so we don't have to thread the ContentResolver
-            // through every removal path.
-        } catch (error: Exception) {
-            Log.w(TAG, "could not delete local file: ${error.message}")
         }
     }
 
+    private fun runOnIo(context: Context, block: (Context) -> Unit) {
+        val task = task(context, block)
+        ioExecutor.execute {
+            try {
+                task()
+            } catch (error: Exception) {
+                Log.w(TAG, "registry change failed", error)
+            }
+        }
+    }
+
+    private fun <T> callOnIo(context: Context, block: (Context) -> T): T =
+        ioExecutor.submit(Callable(task(context, block))).get()
+
+    private lateinit var registryFile: File
+
+    private fun ensureLoaded(app: Context) {
+        if (published != null) return
+        registryFile = File(app.filesDir, REGISTRY_FILE)
+        if (registryFile.exists()) {
+            try {
+                val array = JSONArray(registryFile.readText(Charsets.UTF_8))
+                for (i in 0 until array.length()) {
+                    val json = array.optJSONObject(i) ?: continue
+                    runCatching { Entry.fromJson(json) }
+                        .onSuccess { entry ->
+                            // Whatever was mid-transfer lost its worker with the
+                            // process.
+                            rows[entry.id] = if (entry.status == Status.Downloading) {
+                                entry.copy(status = Status.Queued)
+                            } else {
+                                entry
+                            }
+                        }
+                        .onFailure { Log.w(TAG, "skipping malformed entry: ${it.message}") }
+                }
+            } catch (error: Exception) {
+                // Kept, not overwritten by the empty list this leaves us with:
+                // it is the only record of what the files on disk are.
+                val aside = File(registryFile.path + ".unreadable")
+                registryFile.renameTo(aside)
+                Log.e(TAG, "the registry cannot be read; kept as ${aside.name}", error)
+            }
+        }
+        published = Published(LinkedHashMap(rows))
+        lastNotified = published!!.visible.associateBy { it.id }
+    }
+
+    private fun schedulePersist() {
+        if (persistPending) return
+        persistPending = true
+        // Debounced so a burst of changes (a whole album queued) is one write.
+        ioExecutor.schedule({
+            persistPending = false
+            try {
+                val snapshot = JSONArray()
+                rows.values.forEach { snapshot.put(it.toJson()) }
+                // Written aside and renamed: a process killed halfway through
+                // writing the registry itself would leave no list at all.
+                val pending = File(registryFile.path + ".tmp")
+                pending.writeText(snapshot.toString(), Charsets.UTF_8)
+                if (!pending.renameTo(registryFile)) throw IOException("rename failed")
+            } catch (error: Exception) {
+                Log.w(TAG, "could not persist registry", error)
+            }
+        }, REGISTRY_PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun scheduleNotify() {
+        if (notifyPending) return
+        notifyPending = true
+        val sinceLast = System.nanoTime() / 1_000_000 - notifiedAt
+        val delay = maxOf(LISTENER_NOTIFY_DELAY_MS, LISTENER_NOTIFY_INTERVAL_MS - sinceLast)
+        ioExecutor.schedule({
+            notifyPending = false
+            notifiedAt = System.nanoTime() / 1_000_000
+            val visible = rows.values.filter { !it.removedByUser }
+            val change = diff(lastNotified, visible)
+            lastNotified = visible.associateBy { it.id }
+            if (change.upserts.isNotEmpty() || change.removedIds.isNotEmpty()) {
+                for (listener in synchronized(listeners) { listeners.toList() }) {
+                    try {
+                        listener.onChanged(change)
+                    } catch (error: Exception) {
+                        Log.w(TAG, "listener failed", error)
+                    }
+                }
+            }
+        }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    private fun buildEntryId(): String =
+        "dl-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}"
+
+    private const val PLAYLIST = "playlist"
     private val ACTIVE_OR_COMPLETED = setOf(Status.Queued, Status.Downloading, Status.Completed)
 
     private fun sanitizeForPath(value: String): String =

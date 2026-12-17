@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Handler
 import android.util.Log
 import java.util.concurrent.CopyOnWriteArraySet
@@ -16,9 +15,9 @@ import java.util.concurrent.CopyOnWriteArraySet
  *   1. "Is the network up right now?" — so the recovery layer can choose
  *      between an immediate retry and entering [PlaybackState.WAITING_FOR_NETWORK]
  *      without burning attempts on a dead radio.
- *   2. "Tell me when the network comes back" — so a paused-for-network player
- *      can resume the instant the system reports connectivity, not at the next
- *      arbitrary retry timer.
+ *   2. "Tell me when the phone is on a different network": so a player waiting
+ *      for one resumes at once, and connections left on the old one are dropped
+ *      instead of timed out.
  *
  * Listeners fire on the main thread (the supplied [mainHandler]), so playback
  * state mutations from them are safe to do inline.
@@ -28,7 +27,8 @@ internal class SamoNetworkMonitor(
     private val mainHandler: Handler,
 ) {
     fun interface Listener {
-        fun onNetworkAvailable()
+        /** The phone is on a network, and on a different one than before. */
+        fun onNetworkChanged()
     }
 
     private val connectivityManager: ConnectivityManager? =
@@ -36,16 +36,16 @@ internal class SamoNetworkMonitor(
 
     private val listeners = CopyOnWriteArraySet<Listener>()
 
-    @Volatile
-    private var hasInternet: Boolean = computeInitialOnlineState()
-
     private val callback = object : ConnectivityManager.NetworkCallback() {
+        private var current: Network? = null
+
         override fun onAvailable(network: Network) {
-            hasInternet = true
+            if (network == current) return
+            current = network
             mainHandler.post {
                 listeners.forEach { listener ->
                     try {
-                        listener.onNetworkAvailable()
+                        listener.onNetworkChanged()
                     } catch (error: Exception) {
                         Log.w(TAG, "network listener threw", error)
                     }
@@ -54,17 +54,7 @@ internal class SamoNetworkMonitor(
         }
 
         override fun onLost(network: Network) {
-            // Re-check the system view of connectivity — losing one network
-            // (Wi-Fi) does not mean we're offline if cellular is still up.
-            hasInternet = isAnyNetworkOnline()
-        }
-
-        override fun onCapabilitiesChanged(
-            network: Network,
-            capabilities: NetworkCapabilities,
-        ) {
-            hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            current = null
         }
     }
 
@@ -74,16 +64,10 @@ internal class SamoNetworkMonitor(
         val manager = connectivityManager ?: return
         if (registered) return
         registered = true
-        // Defaultnetworkcallback would be the obvious pick on 24+, but it only
-        // fires for the system DEFAULT route; on a multi-route device (Wi-Fi
-        // up, cellular up, default is Wi-Fi) we still want to know when an
-        // alternate route comes online so a pocketed podcast can resume the
-        // moment the device falls back to cellular.
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
+        // The default network is the one the app's connections use, so it is the
+        // only one whose comings and goings matter here.
         try {
-            manager.registerNetworkCallback(request, callback)
+            manager.registerDefaultNetworkCallback(callback)
         } catch (error: Exception) {
             registered = false
             Log.w(TAG, "failed to register network callback", error)
@@ -101,8 +85,7 @@ internal class SamoNetworkMonitor(
         }
     }
 
-    /** True when the system reports at least one validated internet route. */
-    fun isOnline(): Boolean = hasInternet
+    fun isOnline(): Boolean = isOnline(context)
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -112,17 +95,22 @@ internal class SamoNetworkMonitor(
         listeners.remove(listener)
     }
 
-    private fun computeInitialOnlineState(): Boolean = isAnyNetworkOnline()
-
-    private fun isAnyNetworkOnline(): Boolean {
-        val manager = connectivityManager ?: return true
-        val active = manager.activeNetwork ?: return false
-        val caps = manager.getNetworkCapabilities(active) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }
-
     companion object {
         private const val TAG = "SamoNetwork"
+
+        private fun capabilities(context: Context): NetworkCapabilities? =
+            context.getSystemService(ConnectivityManager::class.java)?.let { manager ->
+                manager.getNetworkCapabilities(manager.activeNetwork)
+            }
+
+        /**
+         * True when the phone is on a network at all. Not whether the internet is
+         * behind it: the server may be in the house, and that works without.
+         */
+        fun isOnline(context: Context): Boolean =
+            capabilities(context)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+
+        fun isMetered(context: Context): Boolean =
+            capabilities(context)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
     }
 }

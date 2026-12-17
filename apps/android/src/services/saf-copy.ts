@@ -1,9 +1,8 @@
 import { DeviceEventEmitter, NativeModules } from 'react-native';
 
-interface SafListedFile {
-    name: string;
-    uri: string;
-}
+import { type CardFile } from '../utils/download-reconcile';
+import { androidLog } from '../utils/log';
+
 
 interface SamoFileSystemNative {
     cancelNativeDownload(downloadId: string): Promise<void>;
@@ -13,7 +12,8 @@ interface SamoFileSystemNative {
         destinationFileUri: string,
         headers?: Record<string, string>,
     ): Promise<{ bytesWritten?: number; totalBytes?: number; uri: string }>;
-    listDownloadAudioFiles(treeUri: string): Promise<SafListedFile[]>;
+    deleteDocuments(documentUris: string[]): Promise<number>;
+    listDownloadAudioFiles(treeUri: string): Promise<CardFile[]>;
     readTextDocument(documentUri: string): Promise<string>;
     setDownloadThrottle(bytesPerSecond: number): Promise<void>;
     streamCopyToSaf(
@@ -35,16 +35,9 @@ const native: SamoFileSystemNative | undefined =
         | undefined;
 
 /**
- * Stream a file:// source into a SAF (content://) tree directory chunk-by-
- * chunk via the native ContentResolver. Returns the resulting content://
- * document URI on success, or null on failure / when the native module isn't
- * available (e.g., the dev client hasn't been rebuilt since this module was
- * added).
- *
- * This is the streaming alternative to base64-round-tripping via the legacy
- * expo-file-system writeAsStringAsync — base64 fits the file as a single
- * string in memory, which OOMs on large audiobooks. The native bridge here
- * uses a 64KB buffer regardless of source size.
+ * Copy a file:// source into the SD card folder and return its content:// address
+ * there, or null when it isn't there in full: no room, or no card. Never read a
+ * song into JS to copy it; as one string it is too big for a long book.
  */
 export const streamCopyToSaf = async (
     sourceFileUri: string,
@@ -62,27 +55,34 @@ export const streamCopyToSaf = async (
             fileName,
             mimeType,
         );
+    } catch (error) {
+        androidLog.warn('Could not move a download to the SD card', { error, fileName });
+        return null;
+    }
+};
+
+/**
+ * Null when the folder couldn't be read, which is not the same as empty: the
+ * caller drops downloads whose files are gone, and an SD card that is slow to
+ * mount must not look like one that was wiped.
+ */
+export const listSafDownloadAudioFiles = async (
+    treeUri: string,
+): Promise<CardFile[] | null> => {
+    if (!native?.listDownloadAudioFiles) {
+        return null;
+    }
+    try {
+        const listed = await native.listDownloadAudioFiles(treeUri);
+        return Array.isArray(listed) ? listed : null;
     } catch {
         return null;
     }
 };
 
-export const isNativeSafCopyAvailable = (): boolean =>
-    typeof native?.streamCopyToSaf === 'function';
-
-export const listSafDownloadAudioFiles = async (
-    treeUri: string,
-): Promise<SafListedFile[]> => {
-    if (!native?.listDownloadAudioFiles) {
-        return [];
-    }
-    try {
-        const listed = await native.listDownloadAudioFiles(treeUri);
-        return Array.isArray(listed) ? listed : [];
-    } catch {
-        return [];
-    }
-};
+/** Says how many it deleted. */
+export const deleteSafDocuments = async (documentUris: string[]): Promise<number> =>
+    native?.deleteDocuments ? native.deleteDocuments(documentUris) : 0;
 
 export const readSafTextDocument = async (documentUri: string): Promise<string | null> => {
     if (!native?.readTextDocument) {

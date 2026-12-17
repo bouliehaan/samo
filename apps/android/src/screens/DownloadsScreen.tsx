@@ -1,5 +1,8 @@
 import { type ServerAuthenticationResult } from '@samo/core/server';
+import { FlashList } from '@shopify/flash-list';
 import {
+    memo,
+    useCallback,
     useEffect,
     useMemo,
     useState,
@@ -12,12 +15,15 @@ import {
 } from 'react-native';
 
 import { ArtworkImage } from '../components/ArtworkImage';
+import { useScrollContentBottomInset } from '../hooks/use-scroll-content-bottom-inset';
 import { getContentSourceFromDownloadCollection } from '../utils/content-source';
 
 import {
     cancelDownload,
     clearAllDownloads,
-    discoverDownloadsOnDisk,
+    deleteSpareDownloadCopies,
+    discoverDownloadsOncePerSession,
+    findSpareDownloadCopies,
     retryAllFailedDownloads,
     type DownloadEntry,
     type DownloadStatus,
@@ -63,24 +69,154 @@ const DOWNLOAD_STATUS_ORDER: DownloadStatus[] = [
     'canceled',
 ];
 
+const FLASH_LIST_MAINTAIN_POSITION_DISABLED = { disabled: true };
+const DRAW_DISTANCE = 400;
+const NO_ENTRIES: DownloadEntry[] = [];
+
+type DownloadListRow =
+    | {
+          collection: DownloadEntry['collection'];
+          count: number;
+          key: string;
+          kind: 'group';
+      }
+    | { entry: DownloadEntry; isLast: boolean; key: string; kind: 'entry' };
+
+const DownloadGroupHeader = memo(function DownloadGroupHeader({
+    collection,
+    count,
+    serverConnection,
+}: {
+    collection: DownloadEntry['collection'];
+    count: number;
+    serverConnection: ServerAuthenticationResult | null;
+}) {
+    return (
+        <View style={styles.downloadGroupHeader}>
+            {collection.artworkUrl || collection.artworkImageId ? (
+                <ArtworkImage
+                    artworkImageId={collection.artworkImageId}
+                    contentSource={getContentSourceFromDownloadCollection(
+                        collection,
+                        serverConnection,
+                    )}
+                    fallbackStyle={[
+                        styles.downloadGroupArtwork,
+                        styles.downloadGroupArtworkFallback,
+                    ]}
+                    letter={collection.title.slice(0, 1)}
+                    serverConnection={serverConnection}
+                    style={styles.downloadGroupArtwork}
+                    uri={collection.artworkUrl}
+                    width={styles.downloadGroupArtwork.width}
+                />
+            ) : (
+                <View
+                    style={[styles.downloadGroupArtwork, styles.downloadGroupArtworkFallback]}
+                />
+            )}
+            <View style={styles.downloadGroupText}>
+                <Text numberOfLines={1} style={styles.downloadGroupTitle}>
+                    {collection.title}
+                </Text>
+                <Text style={styles.downloadGroupSubtitle}>
+                    {count} {count === 1 ? 'track' : 'tracks'} · {collection.type}
+                </Text>
+            </View>
+        </View>
+    );
+});
+
+const DownloadEntryRow = memo(function DownloadEntryRow({
+    entry,
+    isLast,
+    serverConnection,
+}: {
+    entry: DownloadEntry;
+    isLast: boolean;
+    serverConnection: ServerAuthenticationResult | null;
+}) {
+    return (
+        <View style={[styles.downloadRow, isLast && styles.downloadRowLast]}>
+            <View style={styles.downloadRowText}>
+                <Text numberOfLines={1} style={styles.downloadRowTitle}>
+                    {entry.title}
+                </Text>
+                <Text numberOfLines={1} style={styles.downloadRowStatus}>
+                    {getDownloadStatusLabel(entry)}
+                </Text>
+                {entry.status === 'downloading' && entry.progress !== undefined ? (
+                    <View style={styles.downloadProgressTrack}>
+                        <View
+                            style={[
+                                styles.downloadProgressFill,
+                                { width: `${Math.round(entry.progress * 100)}%` },
+                            ]}
+                        />
+                    </View>
+                ) : null}
+            </View>
+            <View style={styles.downloadRowActions}>
+                {entry.status === 'failed' ? (
+                    <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void retryDownload(entry.id, serverConnection)}
+                        style={styles.downloadActionButton}
+                    >
+                        <Text style={styles.downloadActionLabel}>Retry</Text>
+                    </Pressable>
+                ) : null}
+                {entry.status === 'queued' || entry.status === 'downloading' ? (
+                    <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void cancelDownload(entry.id)}
+                        style={styles.downloadActionButton}
+                    >
+                        <Text style={styles.downloadActionLabel}>Cancel</Text>
+                    </Pressable>
+                ) : null}
+                <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void removeDownload(entry.id)}
+                    style={styles.downloadActionButton}
+                >
+                    <Text style={[styles.downloadActionLabel, styles.downloadActionDestructive]}>
+                        Remove
+                    </Text>
+                </Pressable>
+            </View>
+        </View>
+    );
+});
+
+const getRowKey = (row: DownloadListRow) => row.key;
+const getRowType = (row: DownloadListRow) => row.kind;
+
 interface DownloadsScreenProps {
     serverConnection: ServerAuthenticationResult | null;
 }
 
+/** Scrolls itself: the list is as long as everything on the device. */
+
 export const DownloadsScreen = ({
     serverConnection,
 }: DownloadsScreenProps) => {
-    const [entries, setEntries] = useState<DownloadEntry[]>([]);
+    // Null until the registry has been read, so an empty list is never claimed
+    // before we know it is empty.
+    const [loadedEntries, setLoadedEntries] = useState<DownloadEntry[] | null>(null);
+    const entries = loadedEntries ?? NO_ENTRIES;
+    const scrollBottomInset = useScrollContentBottomInset();
     const [storage, setStorage] = useState<StorageLocationPreference>({
         label: 'Internal storage',
     });
     const [isPickingStorage, setIsPickingStorage] = useState(false);
     const [isMigratingStorage, setIsMigratingStorage] = useState(false);
     const [isClearingAll, setIsClearingAll] = useState(false);
+    const [spares, setSpares] = useState<{ bytes: number; count: number } | null>(null);
+    const [isDeletingSpares, setIsDeletingSpares] = useState(false);
 
     useEffect(() => {
-        const unsubscribe = subscribeDownloads(setEntries);
-        void discoverDownloadsOnDisk();
+        const unsubscribe = subscribeDownloads((next) => setLoadedEntries(next));
         return () => {
             unsubscribe();
         };
@@ -99,6 +235,42 @@ export const DownloadsScreen = ({
             unsubscribe();
         };
     }, []);
+
+    const measureSpares = useCallback(async () => {
+        const files = await findSpareDownloadCopies();
+        setSpares({
+            bytes: files.reduce((sum, file) => sum + Math.max(0, file.size), 0),
+            count: files.length,
+        });
+    }, []);
+
+    useEffect(() => {
+        void discoverDownloadsOncePerSession().then(measureSpares);
+    }, [measureSpares, storage.treeUri]);
+
+    const handleDeleteSpares = () => {
+        if (isDeletingSpares || !spares) return;
+        Alert.alert(
+            'Delete extra copies?',
+            `The SD card holds ${spares.count.toLocaleString()} extra copies of songs you already have there. Every song keeps one complete copy.`,
+            [
+                { style: 'cancel', text: 'Cancel' },
+                {
+                    style: 'destructive',
+                    text: 'Delete copies',
+                    onPress: () => {
+                        setIsDeletingSpares(true);
+                        void deleteSpareDownloadCopies()
+                            .then(measureSpares)
+                            .catch(() =>
+                                Alert.alert('Not deleted', 'The SD card could not be read.'),
+                            )
+                            .finally(() => setIsDeletingSpares(false));
+                    },
+                },
+            ],
+        );
+    };
 
     const handlePickSdCard = async () => {
         if (isPickingStorage) return;
@@ -170,22 +342,54 @@ export const DownloadsScreen = ({
         });
     }, [entries]);
 
-    const grouped = useMemo(() => {
-        const map = new Map<
-            string,
-            { collection: DownloadEntry['collection']; entries: DownloadEntry[] }
-        >();
+    const rows = useMemo(() => {
+        const groups = new Map<string, DownloadEntry[]>();
         for (const entry of sortedEntries) {
             const key = `${entry.collection.sourceId}:${entry.collection.id}`;
-            const existing = map.get(key);
+            const existing = groups.get(key);
             if (existing) {
-                existing.entries.push(entry);
+                existing.push(entry);
             } else {
-                map.set(key, { collection: entry.collection, entries: [entry] });
+                groups.set(key, [entry]);
             }
         }
-        return Array.from(map.values());
+        const next: DownloadListRow[] = [];
+        for (const [key, groupEntries] of groups) {
+            next.push({
+                collection: groupEntries[0]!.collection,
+                count: groupEntries.length,
+                key: `group:${key}`,
+                kind: 'group',
+            });
+            groupEntries.forEach((entry, index) => {
+                next.push({
+                    entry,
+                    isLast: index === groupEntries.length - 1,
+                    key: entry.id,
+                    kind: 'entry',
+                });
+            });
+        }
+        return next;
     }, [sortedEntries]);
+
+    const renderRow = useCallback(
+        ({ item: row }: { item: DownloadListRow }) =>
+            row.kind === 'group' ? (
+                <DownloadGroupHeader
+                    collection={row.collection}
+                    count={row.count}
+                    serverConnection={serverConnection}
+                />
+            ) : (
+                <DownloadEntryRow
+                    entry={row.entry}
+                    isLast={row.isLast}
+                    serverConnection={serverConnection}
+                />
+            ),
+        [serverConnection],
+    );
 
     const totalBytes = useMemo(
         () =>
@@ -200,13 +404,15 @@ export const DownloadsScreen = ({
         [sortedEntries],
     );
 
-    return (
+    const header = (
         <View style={styles.section}>
             <Text style={styles.sectionTitle}>Downloads</Text>
             <Text style={styles.downloadsSummary}>
-                {sortedEntries.length === 0
-                    ? 'No downloads yet. Tap the download icon on an album, playlist, audiobook, or podcast to save it for offline listening.'
-                    : `${sortedEntries.length} ${sortedEntries.length === 1 ? 'item' : 'items'} · ${formatBytes(totalBytes) || '0 MB on disk'}`}
+                {loadedEntries === null
+                    ? 'Loading downloads…'
+                    : sortedEntries.length === 0
+                      ? 'No downloads yet. Tap the download icon on an album, playlist, audiobook, or podcast to save it for offline listening.'
+                      : `${sortedEntries.length} ${sortedEntries.length === 1 ? 'item' : 'items'} · ${formatBytes(totalBytes) || '0 MB on disk'}`}
             </Text>
             {sortedEntries.some((entry) => entry.status === 'failed') ? (
                 <Pressable
@@ -251,7 +457,32 @@ export const DownloadsScreen = ({
                         ? 'New downloads move here when they finish. Use Migrate downloads to move existing internal files too.'
                         : 'Default: app-private internal storage. Pick a folder on your SD card if you want downloads to live there instead.'}
                 </Text>
+                {spares && spares.count > 0 ? (
+                    <Text style={styles.downloadsStorageNote}>
+                        {`${spares.count.toLocaleString()} extra copies of songs take up ${formatBytes(spares.bytes) || '0 MB'} on the card.`}
+                    </Text>
+                ) : null}
                 <View style={styles.downloadsStorageActions}>
+                    {spares && spares.count > 0 ? (
+                        <Pressable
+                            accessibilityRole="button"
+                            disabled={isDeletingSpares}
+                            onPress={handleDeleteSpares}
+                            style={[
+                                styles.downloadsStorageButton,
+                                isDeletingSpares && styles.disabledButton,
+                            ]}
+                        >
+                            <Text
+                                style={[
+                                    styles.downloadsStorageButtonLabel,
+                                    styles.downloadActionDestructive,
+                                ]}
+                            >
+                                {isDeletingSpares ? 'Deleting…' : 'Delete extra copies'}
+                            </Text>
+                        </Pressable>
+                    ) : null}
                     <Pressable
                         accessibilityRole="button"
                         disabled={isPickingStorage}
@@ -293,114 +524,24 @@ export const DownloadsScreen = ({
                     ) : null}
                 </View>
             </View>
-            {grouped.map((group) => (
-                <View
-                    key={`${group.collection.sourceId}:${group.collection.id}`}
-                    style={styles.downloadGroup}
-                >
-                    <View style={styles.downloadGroupHeader}>
-                        {group.collection.artworkUrl || group.collection.artworkImageId ? (
-                            <ArtworkImage
-                                artworkImageId={group.collection.artworkImageId}
-                                contentSource={getContentSourceFromDownloadCollection(
-                                    group.collection,
-                                    serverConnection,
-                                )}
-                                fallbackStyle={[
-                                    styles.downloadGroupArtwork,
-                                    styles.downloadGroupArtworkFallback,
-                                ]}
-                                letter={group.collection.title.slice(0, 1)}
-                                serverConnection={serverConnection}
-                                style={styles.downloadGroupArtwork}
-                                uri={group.collection.artworkUrl}
-                                width={styles.downloadGroupArtwork.width}
-                            />
-                        ) : (
-                            <View
-                                style={[
-                                    styles.downloadGroupArtwork,
-                                    styles.downloadGroupArtworkFallback,
-                                ]}
-                            />
-                        )}
-                        <View style={styles.downloadGroupText}>
-                            <Text numberOfLines={1} style={styles.downloadGroupTitle}>
-                                {group.collection.title}
-                            </Text>
-                            <Text style={styles.downloadGroupSubtitle}>
-                                {group.entries.length}{' '}
-                                {group.entries.length === 1 ? 'track' : 'tracks'} ·{' '}
-                                {group.collection.type}
-                            </Text>
-                        </View>
-                    </View>
-                    {group.entries.map((entry) => (
-                        <View key={entry.id} style={styles.downloadRow}>
-                            <View style={styles.downloadRowText}>
-                                <Text numberOfLines={1} style={styles.downloadRowTitle}>
-                                    {entry.title}
-                                </Text>
-                                <Text numberOfLines={1} style={styles.downloadRowStatus}>
-                                    {getDownloadStatusLabel(entry)}
-                                </Text>
-                                {entry.status === 'downloading' &&
-                                entry.progress !== undefined ? (
-                                    <View style={styles.downloadProgressTrack}>
-                                        <View
-                                            style={[
-                                                styles.downloadProgressFill,
-                                                {
-                                                    width: `${Math.round(
-                                                        (entry.progress ?? 0) * 100,
-                                                    )}%`,
-                                                },
-                                            ]}
-                                        />
-                                    </View>
-                                ) : null}
-                            </View>
-                            <View style={styles.downloadRowActions}>
-                                {entry.status === 'failed' ? (
-                                    <Pressable
-                                        accessibilityRole="button"
-                                        onPress={() =>
-                                            void retryDownload(entry.id, serverConnection)
-                                        }
-                                        style={styles.downloadActionButton}
-                                    >
-                                        <Text style={styles.downloadActionLabel}>Retry</Text>
-                                    </Pressable>
-                                ) : null}
-                                {entry.status === 'queued' ||
-                                entry.status === 'downloading' ? (
-                                    <Pressable
-                                        accessibilityRole="button"
-                                        onPress={() => void cancelDownload(entry.id)}
-                                        style={styles.downloadActionButton}
-                                    >
-                                        <Text style={styles.downloadActionLabel}>Cancel</Text>
-                                    </Pressable>
-                                ) : null}
-                                <Pressable
-                                    accessibilityRole="button"
-                                    onPress={() => void removeDownload(entry.id)}
-                                    style={styles.downloadActionButton}
-                                >
-                                    <Text
-                                        style={[
-                                            styles.downloadActionLabel,
-                                            styles.downloadActionDestructive,
-                                        ]}
-                                    >
-                                        Remove
-                                    </Text>
-                                </Pressable>
-                            </View>
-                        </View>
-                    ))}
-                </View>
-            ))}
         </View>
+    );
+
+    return (
+        <FlashList
+            contentContainerStyle={[
+                styles.content,
+                styles.utilityScrollContent,
+                { paddingBottom: scrollBottomInset },
+            ]}
+            data={rows}
+            drawDistance={DRAW_DISTANCE}
+            getItemType={getRowType}
+            keyExtractor={getRowKey}
+            ListHeaderComponent={header}
+            maintainVisibleContentPosition={FLASH_LIST_MAINTAIN_POSITION_DISABLED}
+            renderItem={renderRow}
+            style={styles.tabUtilityScene}
+        />
     );
 };

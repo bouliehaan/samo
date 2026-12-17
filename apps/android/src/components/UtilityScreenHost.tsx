@@ -166,17 +166,22 @@ export const UtilityScreenHost = memo(function UtilityScreenHost() {
                 key={screen}
                 style={styles.tabUtilityScene}
             >
-                <ScrollView
-                    contentContainerStyle={[
-                        styles.content,
-                        styles.utilityScrollContent,
-                        { paddingBottom: scrollBottomInset },
-                    ]}
-                    keyboardShouldPersistTaps="handled"
-                    style={styles.tabUtilityScene}
-                >
-                    {content}
-                </ScrollView>
+                {screen === 'downloads' ? (
+                    // Its own list: inside a ScrollView every row would mount.
+                    content
+                ) : (
+                    <ScrollView
+                        contentContainerStyle={[
+                            styles.content,
+                            styles.utilityScrollContent,
+                            { paddingBottom: scrollBottomInset },
+                        ]}
+                        keyboardShouldPersistTaps="handled"
+                        style={styles.tabUtilityScene}
+                    >
+                        {content}
+                    </ScrollView>
+                )}
             </Reanimated.View>
         </Reanimated.View>
     );

@@ -79,6 +79,35 @@ internal object SamoCatalogDb {
             arrayOf(sourceId, trackId),
         )
 
+    data class Song(val id: String, val title: String, val artist: String?)
+
+    /** A playlist's songs in order, as of the last catalog sync. */
+    fun playlistSongs(context: Context, sourceId: String, playlistId: String): List<Song> {
+        val db = ensureReader(context) ?: return emptyList()
+        return try {
+            db.rawQuery(
+                """
+                SELECT track_id, title, artist
+                FROM catalog_track
+                WHERE source_id = ?
+                  AND container_type = 'playlist'
+                  AND container_id = ?
+                ORDER BY position
+                """.trimIndent(),
+                arrayOf(sourceId, playlistId),
+            ).use { cursor ->
+                val songs = ArrayList<Song>(cursor.count)
+                while (cursor.moveToNext()) {
+                    songs.add(Song(cursor.getString(0), cursor.getString(1) ?: "", cursor.getString(2)))
+                }
+                songs
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "playlist songs query failed", error)
+            emptyList()
+        }
+    }
+
     /**
      * `image_*` metadata-image id stored on the track row (embedded cover for
      * an unalbummed track / per-track scan artwork). Falls back to null when

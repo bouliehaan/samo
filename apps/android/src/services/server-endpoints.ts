@@ -1,6 +1,9 @@
-import { normalizeBaseUrl, type ServerAuthenticationResult } from '@samo/core/server';
+import {
+    getServerConnectionKey,
+    normalizeBaseUrl,
+    type ServerAuthenticationResult,
+} from '@samo/core/server';
 
-import { getPersistedServerAuthKey } from './persisted-server';
 import { fsGetItem, fsSetItem } from './fs-storage';
 import { isLanServerUrl } from '../utils/auth-url';
 import { safeParseJson } from '../utils/json';
@@ -104,7 +107,7 @@ export const peekEndpointProfile = (
     if (!authentication || !cache) {
         return {};
     }
-    return cache[getPersistedServerAuthKey(authentication)] ?? {};
+    return cache[getServerConnectionKey(authentication)] ?? {};
 };
 
 export const loadEndpointProfiles = async (): Promise<void> => {
@@ -115,7 +118,7 @@ export const getEndpointProfile = async (
     authentication: ServerAuthenticationResult,
 ): Promise<ServerEndpointProfile> => {
     const all = await loadAll();
-    return all[getPersistedServerAuthKey(authentication)] ?? {};
+    return all[getServerConnectionKey(authentication)] ?? {};
 };
 
 export const updateEndpointProfile = async (
@@ -123,7 +126,7 @@ export const updateEndpointProfile = async (
     patch: Partial<ServerEndpointProfile>,
 ): Promise<ServerEndpointProfile> => {
     const all = await loadAll();
-    const key = getPersistedServerAuthKey(authentication);
+    const key = getServerConnectionKey(authentication);
     const next: ServerEndpointProfile = { ...(all[key] ?? {}) };
 
     for (const [field, value] of Object.entries(patch) as Array<
@@ -149,7 +152,7 @@ export const forgetEndpointProfile = async (
     authentication: ServerAuthenticationResult,
 ): Promise<void> => {
     const all = await loadAll();
-    const key = getPersistedServerAuthKey(authentication);
+    const key = getServerConnectionKey(authentication);
     if (!(key in all)) {
         return;
     }

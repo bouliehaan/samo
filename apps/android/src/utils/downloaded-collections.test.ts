@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { type DownloadEntry, type DownloadStatus } from '../services/download-manager';
 
-import { pickDownloadedPlaylistCollections } from './downloaded-collections';
+import { buildDownloadedCollectionSnapshot } from './downloaded-collections';
+import { getDownloadedCollectionKey } from './download-keys';
 
 const entry = (
     over: Omit<Partial<DownloadEntry>, 'collection'> &
@@ -23,76 +24,34 @@ const entry = (
     trackId: over.trackId ?? over.id,
 });
 
-describe('pickDownloadedPlaylistCollections', () => {
-    it('returns one entry per playlist, deduped across its tracks', () => {
-        const picked = pickDownloadedPlaylistCollections([
+describe('buildDownloadedCollectionSnapshot', () => {
+    const playlistKey = getDownloadedCollectionKey('samo:https://host', 'playlist-1');
+
+    it('ticks a playlist only when every song it waits for is here', () => {
+        const done = entry({ id: 'a' });
+        expect(buildDownloadedCollectionSnapshot([done]).keys.has(playlistKey)).toBe(true);
+        for (const status of ['queued', 'downloading', 'failed'] as DownloadStatus[]) {
+            const { collections, keys, trackKeys } = buildDownloadedCollectionSnapshot([
+                done,
+                entry({ id: 'b', status }),
+            ]);
+            expect(keys.has(playlistKey)).toBe(false);
+            expect(collections).toHaveLength(1);
+            expect(trackKeys.size).toBe(1);
+        }
+    });
+
+    it('does not wait for a song the user cancelled', () => {
+        const entries = [entry({ id: 'a' }), entry({ id: 'b', status: 'canceled' })];
+        expect(buildDownloadedCollectionSnapshot(entries).keys.has(playlistKey)).toBe(true);
+    });
+
+    it('says so when only the tick changed', () => {
+        const before = buildDownloadedCollectionSnapshot([entry({ id: 'a' })]);
+        const after = buildDownloadedCollectionSnapshot([
             entry({ id: 'a' }),
-            entry({ id: 'b' }),
-            entry({ collection: { id: 'playlist-2' }, id: 'c' }),
+            entry({ id: 'b', status: 'queued' }),
         ]);
-
-        expect(picked.map((collection) => collection.id)).toEqual(['playlist-1', 'playlist-2']);
-    });
-
-    it('ignores collections that are not playlists', () => {
-        const picked = pickDownloadedPlaylistCollections([
-            entry({ collection: { id: 'album-1', type: 'album' }, id: 'a' }),
-            entry({ collection: { id: 'book-1', type: 'audiobook' }, id: 'b' }),
-        ]);
-
-        expect(picked).toEqual([]);
-    });
-
-    it('counts a playlist as downloaded on a single completed track, so a partly failed download is still topped up', () => {
-        const picked = pickDownloadedPlaylistCollections([
-            entry({ id: 'a' }),
-            entry({ id: 'b', status: 'failed' }),
-        ]);
-
-        expect(picked).toHaveLength(1);
-    });
-
-    it('holds back a playlist with nothing completed — it was never downloaded', () => {
-        const picked = pickDownloadedPlaylistCollections([
-            entry({ id: 'a', status: 'queued' }),
-            entry({ id: 'b', status: 'canceled' }),
-        ]);
-
-        expect(picked).toEqual([]);
-    });
-
-    it('separates playlists that share an id across two servers', () => {
-        const picked = pickDownloadedPlaylistCollections([
-            entry({ id: 'a' }),
-            entry({ collection: { sourceId: 'samo:https://other' }, id: 'b' }),
-        ]);
-
-        expect(picked.map((collection) => collection.sourceId)).toEqual([
-            'samo:https://host',
-            'samo:https://other',
-        ]);
-    });
-
-    it('scopes to one playlist when the caller knows which one changed', () => {
-        const picked = pickDownloadedPlaylistCollections(
-            [entry({ id: 'a' }), entry({ collection: { id: 'playlist-2' }, id: 'b' })],
-            { playlistId: 'playlist-2' },
-        );
-
-        expect(picked.map((collection) => collection.id)).toEqual(['playlist-2']);
-    });
-
-    it('scopes by source so a same-id playlist on another server is left alone', () => {
-        const picked = pickDownloadedPlaylistCollections(
-            [
-                entry({ id: 'a' }),
-                entry({ collection: { sourceId: 'samo:https://other' }, id: 'b' }),
-            ],
-            { playlistId: 'playlist-1', sourceId: 'samo:https://other' },
-        );
-
-        expect(picked.map((collection) => collection.sourceId)).toEqual([
-            'samo:https://other',
-        ]);
+        expect(after.signature).not.toBe(before.signature);
     });
 });

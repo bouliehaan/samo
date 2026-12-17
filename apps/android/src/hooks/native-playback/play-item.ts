@@ -11,7 +11,7 @@ import {
 import { getPlaybackQueue, setPlaybackQueue } from '../../state/playback-queue-store';
 import { getAndroidPlaybackState, setAndroidPlaybackState } from '../../state/playback-store';
 import { setAppSessionIsShuffled } from '../../state/app-session';
-import { isOfflineNow } from '../../state/network-state';
+import { getNetworkSnapshot, isOfflineNow } from '../../state/network-state';
 import { buildPlaybackProgressContextFromPlayable } from '../../utils/playback-progress-math';
 import { resolveLocalPlayback } from '../../utils/offline-playback';
 import {
@@ -249,6 +249,7 @@ export const playQueuedItem = async (
     const nativeItem = await preparePlaybackItemForNative(
         itemToPlay,
         ctx.serverConnectionsRef.current,
+        { casting: ctx.castConnectedRef.current },
     );
     if (!isCommittedPlaybackSession()) return;
     const currentQueueItem = playableQueueItems[nextQueueIndex];
@@ -318,14 +319,19 @@ export const playQueuedItem = async (
             : await resolveLocalPlayback(nativeItem);
         if (!isCurrentPlaybackSession()) return;
 
-        // Offline, `resolveLocalPlayback` has just given the authoritative
-        // answer to "is this on the device?" — so a URL that is still remote is
-        // a track that cannot play, and starting it would buffer until the
-        // recovery layer parked it with no explanation. Say so instead. This
-        // sits AFTER the resolve deliberately: the synchronous registry peek
-        // used elsewhere answers null while the registry is cold, and refusing
-        // to play something the user did download is far worse than a slow no.
-        if (isOfflineNow() && /^https?:/i.test(playable.url)) {
+        // Radio and books cannot play without the server: say so now. Songs and
+        // episodes go to native even then. It may hold one it streamed earlier;
+        // it plays the next song in the queue that is on the phone if not; and
+        // with none of those it starts by itself once there is a connection.
+        // Unless the user has asked for no network at all.
+        const isRemote = /^https?:/i.test(playable.url);
+        const needsServer = playable.source !== 'music' && playable.source !== 'podcast';
+        if (
+            isRemote &&
+            (needsServer
+                ? isOfflineNow()
+                : getNetworkSnapshot().offlinePreference === 'forced')
+        ) {
             setAndroidPlaybackState({
                 durationMs: getPlaybackItemDurationMs(nativeItem),
                 item: nativeItem,

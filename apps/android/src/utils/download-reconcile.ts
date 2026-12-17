@@ -1,76 +1,59 @@
 import { type DownloadEntry } from '../services/download-manager';
 
-// Pure helpers for reconciling the downloads registry against the files that
-// actually exist on disk. Discovery used to trust any registry/sidecar row and
-// hand it straight back to the native owner via replaceAll(); a `completed` row
-// whose file had been deleted therefore reappeared in the Downloads list on
-// every screen mount and survived "Delete all downloads" forever (the sidecar
-// re-proposed it each time). These functions encode the keep/prune decision so
-// the manager only resurrects rows whose bytes are genuinely present.
-//
-// All I/O (statting a file:// path, listing the SAF tree) is injected by the
-// caller so this module stays unit-testable with no native-module dependency,
-// matching the pure-logic test pattern used elsewhere in apps/android.
+// Pure helpers for holding the downloads registry against the files that are
+// actually on the SD card. All I/O (listing the tree, checking a path) is the
+// caller's, so this module stays unit-testable with no native dependency.
 
-/** True when both lists hold exactly the same entry ids (order-insensitive). */
-export const sameRegistryById = (
-    a: DownloadEntry[],
-    b: DownloadEntry[],
-): boolean => {
-    if (a.length !== b.length) return false;
-    const ids = new Set(a.map((entry) => entry.id));
-    return b.every((entry) => ids.has(entry.id));
+/** A file in the user's SD card folder. `size` is -1 when the card won't say. */
+export interface CardFile {
+    name: string;
+    size: number;
+    uri: string;
+}
+
+export const sanitizeForPath = (value: string): string =>
+    value.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80) || 'item';
+
+/** The one name a song has on the card. */
+export const getCardFileName = (trackId: string): string => `${sanitizeForPath(trackId)}.audio`;
+
+/** Android calls a second file of the same name "x.audio (1)". */
+const stripCopyNumber = (name: string): string => name.replace(/ \(\d+\)$/, '');
+
+const decode = (value: string): string => {
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
 };
 
 /**
- * Index a SAF document URI under several keys so a stored `localUri` can be
- * matched tolerantly: the raw URI, its percent-decoded form, and the trailing
- * path segment (the document id) in both forms. The same `.audio` document
- * listed by the tree and stored on the entry can differ only in encoding, so
- * matching on any of these is safe and avoids false prunes.
+ * The card's files by address. One document can be written down with or without
+ * percent-encoding, and by its whole URI or only the document id at its end, so
+ * each file is filed under all of these.
  */
-export const addSafUriKeys = (set: Set<string>, uri: string): void => {
-    if (!uri) return;
-    set.add(uri);
-    try {
-        set.add(decodeURIComponent(uri));
-    } catch {
-        // ignore malformed escapes
-    }
-    const tail = uri.split('/').pop();
-    if (tail) {
-        set.add(tail);
-        try {
-            set.add(decodeURIComponent(tail));
-        } catch {
-            // ignore
-        }
-    }
+export type CardIndex = Map<string, CardFile>;
+
+const getUriKeys = (uri: string): string[] => {
+    const tail = uri.split('/').pop() ?? uri;
+    return [uri, decode(uri), tail, decode(tail)];
 };
 
-/** Build the lookup set for an enumerated SAF tree's `.audio` document URIs. */
-export const buildSafFileKeySet = (uris: string[]): Set<string> => {
-    const set = new Set<string>();
-    for (const uri of uris) addSafUriKeys(set, uri);
-    return set;
+export const indexCardFiles = (files: CardFile[]): CardIndex => {
+    const index: CardIndex = new Map();
+    for (const file of files) {
+        for (const key of getUriKeys(file.uri)) index.set(key, file);
+    }
+    return index;
 };
 
-/** Whether a content:// `localUri` corresponds to a file present in the tree. */
-export const safUriMatches = (keys: Set<string>, uri: string): boolean => {
-    if (keys.has(uri)) return true;
-    try {
-        if (keys.has(decodeURIComponent(uri))) return true;
-    } catch {
-        // ignore
+export const findCardFile = (index: CardIndex, uri: string): CardFile | undefined => {
+    for (const key of getUriKeys(uri)) {
+        const file = key ? index.get(key) : undefined;
+        if (file) return file;
     }
-    const tail = uri.split('/').pop();
-    if (!tail) return false;
-    if (keys.has(tail)) return true;
-    try {
-        return keys.has(decodeURIComponent(tail));
-    } catch {
-        return false;
-    }
+    return undefined;
 };
 
 /**
@@ -92,33 +75,93 @@ export const isResurrectableSidecarEntry = (entry: DownloadEntry): boolean =>
 export const isSidecarRecoverable = (entry: DownloadEntry): boolean =>
     entry.status === 'completed' && !!entry.localUri;
 
-export type ReconcileDecision =
-    | { kind: 'keep' }
-    | { kind: 'prune' }
-    | { kind: 'stat-file'; uri: string };
+const isInTree = (uri: string, treeUri: string): boolean =>
+    decode(uri).startsWith(`${decode(treeUri)}/document/`);
+
+/** All of the song is in `file`. A card that filled up holds empty and cut ones. */
+const isWhole = (file: CardFile, entry: DownloadEntry): boolean => {
+    const expected = entry.totalBytes ?? entry.bytesDownloaded;
+    return file.size !== 0 && (file.size < 0 || !expected || file.size === expected);
+};
+
+/** samo's own list of what is downloaded, kept next to the songs. */
+export const REGISTRY_SIDECAR_FILENAME = 'samo-download-registry.json';
 
 /**
- * Decide what to do with one entry given the set of files known to exist in the
- * chosen SAF tree (or `null` when the tree couldn't be enumerated).
+ * Hold the downloads against the files in the SD card folder `treeUri`.
  *
- * - Non-`completed` rows (queued / downloading / failed / canceled) have no file
- *   yet and are always kept.
- * - A `completed` row with no `localUri` can never play → prune.
- * - A content:// row is kept iff its file is still in the tree. When the tree
- *   couldn't be listed (`safFileKeys === null`) it is kept, to avoid a false
- *   prune of real downloads on a transient SAF failure.
- * - A file:// (or bare-path) row needs an async stat the caller performs.
+ * `moved` gives rows the address of a whole copy of their song, if it is not the
+ * one they name: that file is gone or damaged, or it is a duplicate, or the song
+ * is still in the phone's own storage, or the row is waiting to download a song
+ * the card has. `missingIds` are the rows the card should have a file for and
+ * doesn't. A file in another folder, from before the user
+ * picked this one, was not looked for and is not missed.
  */
-export const decideEntry = (
-    entry: DownloadEntry,
-    safFileKeys: Set<string> | null,
-): ReconcileDecision => {
-    if (entry.status !== 'completed') return { kind: 'keep' };
-    const uri = entry.localUri;
-    if (!uri) return { kind: 'prune' };
-    if (uri.startsWith('content://')) {
-        if (safFileKeys === null) return { kind: 'keep' };
-        return safUriMatches(safFileKeys, uri) ? { kind: 'keep' } : { kind: 'prune' };
+export const holdAgainstCard = (
+    entries: DownloadEntry[],
+    treeUri: string,
+    files: CardFile[],
+): { missingIds: string[]; moved: Record<string, string> } => {
+    const index = indexCardFiles(files);
+    // A folder that failed to be read can look like an empty one. Our own list is
+    // always in there, so a listing without it does not say what is gone.
+    const canTellGone = files.some((file) => file.name === REGISTRY_SIDECAR_FILENAME);
+    const copies = new Map<string, CardFile[]>();
+    for (const file of files) {
+        const name = stripCopyNumber(file.name);
+        const held = copies.get(name);
+        if (held) held.push(file);
+        else copies.set(name, [file]);
     }
-    return { kind: 'stat-file', uri };
+    // The plain name first, so every row of a song settles on the same file.
+    for (const held of copies.values()) {
+        held.sort((a, b) => a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
+    }
+
+    const missingIds: string[] = [];
+    const moved: Record<string, string> = {};
+    for (const entry of entries) {
+        const best = copies
+            .get(getCardFileName(entry.trackId))
+            ?.find((file) => isWhole(file, entry));
+        if (entry.status === 'queued' || entry.status === 'failed') {
+            // Waiting to be downloaded, with the song on the card all along. Its
+            // length has to be known, or a cut file would pass for the song.
+            if (best && entry.totalBytes) moved[entry.id] = best.uri;
+            continue;
+        }
+        if (entry.status !== 'completed' || !entry.localUri) continue;
+        const own = isInTree(entry.localUri, treeUri)
+            ? findCardFile(index, entry.localUri)
+            : undefined;
+        if (best) {
+            if (best !== own) moved[entry.id] = best.uri;
+        } else if (
+            canTellGone &&
+            isInTree(entry.localUri, treeUri) &&
+            !(own && isWhole(own, entry))
+        ) {
+            missingIds.push(entry.id);
+        }
+    }
+    return { missingIds, moved };
+};
+
+/**
+ * Files on the card that no download uses, of songs that have a whole file of
+ * their own there. Songs with no download at all are left alone.
+ */
+export const findSpareCopies = (entries: DownloadEntry[], files: CardFile[]): CardFile[] => {
+    const index = indexCardFiles(files);
+    const used = new Set<CardFile>();
+    const safeSongs = new Set<string>();
+    for (const entry of entries) {
+        const own = entry.localUri ? findCardFile(index, entry.localUri) : undefined;
+        if (!own) continue;
+        used.add(own);
+        if (entry.status === 'completed' && isWhole(own, entry)) {
+            safeSongs.add(stripCopyNumber(own.name));
+        }
+    }
+    return files.filter((file) => !used.has(file) && safeSongs.has(stripCopyNumber(file.name)));
 };

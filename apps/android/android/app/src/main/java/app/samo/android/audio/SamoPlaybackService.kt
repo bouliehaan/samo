@@ -19,6 +19,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -83,6 +84,13 @@ class SamoPlaybackService : MediaSessionService() {
         // provider builds the proper MediaStyle (play/pause/prev/next) and
         // pulls a Palette-derived background color from the cover art.
         setMediaNotificationProvider(SamoMediaNotificationProvider(this))
+        SamoServerAddress.watch(this)
+        SamoServerAddress.addListener(networkListener)
+    }
+
+    // How much may be fetched ahead depends on the network.
+    private val networkListener: () -> Unit = {
+        mainHandler.post { player?.let { SamoTracks.follow(this, it) } }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,6 +135,7 @@ class SamoPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        SamoServerAddress.removeListener(networkListener)
         mainHandler.removeCallbacksAndMessages(null)
         releaseWifiLock()
         releaseWakeLock()
@@ -140,6 +149,7 @@ class SamoPlaybackService : MediaSessionService() {
         }
         mediaSession = null
         player = null
+        SamoDownloads.playerStarved = false
         super.onDestroy()
     }
 
@@ -258,26 +268,17 @@ class SamoPlaybackService : MediaSessionService() {
         // cross-protocol radio redirect (6969 -> 8050) per its client config.
         val httpDataSourceFactory = OkHttpDataSource.Factory(SamoHttp.stream)
             .setDefaultRequestProperties(requestHeaders)
-        // Disk cache is opt-in: progressive podcast streams with auth query
-        // params and Range seeks are unreliable through SimpleCache today.
-        val dataSourceFactory = SamoStreamCache.buildDataSourceFactory(
+        // Songs and episodes come from the phone when they are on it, and are
+        // put on it, whole, when they are not. Everything else is read straight
+        // from the network. Either way the address and the token are filled in as
+        // each one is opened, so a long queue outlives both.
+        val dataSourceFactory = SamoTracks.dataSourceFactory(
             this,
-            httpDataSourceFactory,
-            enableDiskCache = false,
+            samoNetworkSourceFactory(this, httpDataSourceFactory),
         )
-        // Direct podcast enclosures get an open-failure fallback onto the
-        // authenticated server proxy (inert for every other URL). Above that,
-        // re-mint each music track's stream token at the moment ExoPlayer opens
-        // its DataSource. With the full queue loaded as a Media3 playlist,
-        // ExoPlayer pre-buffers upcoming items and opens this just before each
-        // track plays — so a long queue survives hours with the screen off,
-        // entirely natively, with no token minted at queue-build time able to
-        // expire mid-session. Non-music / non-Samo URIs pass through untouched.
-        val fallbackDataSourceFactory = SamoDirectStreamFallback.wrap(this, dataSourceFactory)
-        val resolvingDataSourceFactory = SamoResolvingDataSource.wrap(this, fallbackDataSourceFactory)
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
-        val mediaSourceFactory = DefaultMediaSourceFactory(resolvingDataSourceFactory, extractorsFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(SamoLoadErrorHandlingPolicy())
         // One tuned LoadControl for every source type (music, podcast,
         // audiobook, radio): enough buffer to ride out Wi-Fi handoffs without
@@ -308,6 +309,22 @@ class SamoPlaybackService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isPlayerPlaying = isPlaying
                 updateLocks()
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                SamoDownloads.playerStarved =
+                    player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+                if (
+                    events.containsAny(
+                        Player.EVENT_TIMELINE_CHANGED,
+                        Player.EVENT_MEDIA_ITEM_TRANSITION,
+                        Player.EVENT_PLAYBACK_STATE_CHANGED,
+                        Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                        Player.EVENT_REPEAT_MODE_CHANGED,
+                    )
+                ) {
+                    SamoTracks.follow(this@SamoPlaybackService, player)
+                }
             }
         })
         // ExoPlayer defaults to software decode; SamoAudioEngine dynamically
@@ -444,6 +461,14 @@ private class SamoLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(
         loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
     ): Long {
+        // "No such file" and "not signed in" stay the same for being asked
+        // again. The recovery layer knows what to do about them.
+        val error = loadErrorInfo.exception
+        if (error is HttpDataSource.InvalidResponseCodeException &&
+            error.responseCode in setOf(401, 403, 404, 410)
+        ) {
+            return C.TIME_UNSET
+        }
         val base = super.getRetryDelayMsFor(loadErrorInfo)
         if (base == C.TIME_UNSET) return base
         return base.coerceAtMost(3_000L)

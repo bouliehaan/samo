@@ -17,9 +17,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Periodic sweep that puts broken downloads back in the queue.
  *
- * [SamoDownloadWorker] gives a single transfer three strikes and then stops,
- * which is the right call for one worker — unbounded backoff inside a job is
- * how this stack got its zombie downloads. But it leaves the entry parked as
+ * [SamoDownloads] gives a song the server answers badly for three strikes and
+ * then stops, which is right for one pass over the queue. But it leaves the
+ * entry parked as
  * Failed with nothing behind it except a Retry button on a screen the user has
  * no reason to visit, and the reasons transfers break are overwhelmingly
  * temporary: the server was asleep, the phone was on cellular with no
@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit
  * So the retry surface lives out here instead, on the clock, where a widening
  * backoff is affordable. [SamoDownloadRecovery] decides which rows are
  * eligible and when; this worker just applies that verdict on a schedule and
- * hands the survivors back to WorkManager.
+ * puts the survivors back in the queue.
  *
  * It transfers nothing itself and holds no foreground notification: the
  * transfers it re-queues run in [SamoDownloadWorker] under the existing
@@ -42,16 +42,10 @@ internal class SamoDownloadRecoveryWorker(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         return try {
-            val result = withContext(Dispatchers.IO) {
+            val requeued = withContext(Dispatchers.IO) {
                 SamoDownloads.sweepRecoverable(applicationContext)
             }
-            if (result.requeued > 0 || result.deferred > 0 || result.unrecoverable > 0) {
-                Log.i(
-                    TAG,
-                    "download sweep: requeued=${result.requeued} waiting=${result.deferred} " +
-                        "unrecoverable=${result.unrecoverable} heldBack=${result.heldBack}",
-                )
-            }
+            if (requeued > 0) Log.i(TAG, "download sweep: requeued=$requeued")
             Result.success()
         } catch (error: Throwable) {
             // Never Result.retry(): the next periodic firing IS the retry, and

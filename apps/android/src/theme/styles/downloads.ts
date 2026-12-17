@@ -15,12 +15,6 @@ export const downloadStyles = StyleSheet.create({
         fontSize: 11,
         fontWeight: '700',
     },
-    downloadGroup: {
-        backgroundColor: colors.surface,
-        borderRadius: 10,
-        marginTop: spacing.sm,
-        padding: spacing.sm,
-    },
     downloadGroupArtwork: {
         backgroundColor: '#2a2a2c',
         borderRadius: 6,
@@ -31,11 +25,19 @@ export const downloadStyles = StyleSheet.create({
         alignItems: 'center',
         justifyContent: 'center',
     },
+    // A group's card is drawn in pieces, one per list row: this is its top, the
+    // rows under it are its body, and downloadRowLast closes it.
     downloadGroupHeader: {
         alignItems: 'center',
+        backgroundColor: colors.surface,
+        borderTopLeftRadius: 10,
+        borderTopRightRadius: 10,
         flexDirection: 'row',
         gap: 10,
-        marginBottom: 6,
+        marginTop: spacing.sm,
+        paddingBottom: 6,
+        paddingHorizontal: spacing.sm,
+        paddingTop: spacing.sm,
     },
     downloadGroupSubtitle: {
         color: colors.muted,
@@ -65,8 +67,15 @@ export const downloadStyles = StyleSheet.create({
     },
     downloadRow: {
         alignItems: 'center',
+        backgroundColor: colors.surface,
         flexDirection: 'row',
+        paddingHorizontal: spacing.sm,
         paddingVertical: 8,
+    },
+    downloadRowLast: {
+        borderBottomLeftRadius: 10,
+        borderBottomRightRadius: 10,
+        paddingBottom: 8 + spacing.sm,
     },
     downloadRowActions: {
         alignItems: 'center',

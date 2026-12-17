@@ -1,7 +1,6 @@
 package app.samo.android.audio
 
 import android.content.ContentResolver
-import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.facebook.react.bridge.Arguments
@@ -9,12 +8,11 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CancellationException
@@ -186,86 +184,12 @@ class SamoFileSystemModule(
         promise: Promise,
     ) {
         ioExecutor.execute {
-            val src =
-                try {
-                    File(Uri.parse(sourceFileUri).path ?: sourceFileUri.removePrefix("file://"))
-                } catch (error: Exception) {
-                    promise.reject("SAMO_FS_ERROR", error.message ?: "Bad source URI", error)
-                    return@execute
-                }
-
-            if (!src.exists() || !src.isFile) {
-                promise.reject("SAMO_FS_ERROR", "Source file does not exist: ${src.path}")
-                return@execute
-            }
-
-            val resolver: ContentResolver = reactContext.contentResolver
-            val treeUri =
-                try {
-                    Uri.parse(parentTreeUri)
-                } catch (error: Exception) {
-                    promise.reject("SAMO_FS_ERROR", error.message ?: "Bad tree URI", error)
-                    return@execute
-                }
-
-            val docId =
-                try {
-                    DocumentsContract.getTreeDocumentId(treeUri)
-                } catch (error: Exception) {
-                    promise.reject(
-                        "SAMO_FS_ERROR",
-                        "Tree URI is not a SAF tree: ${error.message}",
-                        error,
-                    )
-                    return@execute
-                }
-            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-
-            var createdUri: Uri? = null
             try {
-                createdUri =
-                    DocumentsContract.createDocument(
-                        resolver,
-                        parentDocUri,
-                        if (mimeType.isBlank()) "application/octet-stream" else mimeType,
-                        fileName,
-                    )
-                if (createdUri == null) {
-                    promise.reject(
-                        "SAMO_FS_ERROR",
-                        "Could not create destination file in the chosen folder. Re-pick the SD card folder to refresh permissions.",
-                    )
-                    return@execute
-                }
-
-                FileInputStream(src).use { input ->
-                    val output: OutputStream =
-                        resolver.openOutputStream(createdUri, "wt")
-                            ?: throw IllegalStateException(
-                                "Could not open output stream for SAF URI",
-                            )
-                    output.use { sink ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            sink.write(buffer, 0, read)
-                        }
-                        sink.flush()
-                    }
-                }
-
-                promise.resolve(createdUri.toString())
+                val source = File(Uri.parse(sourceFileUri).path ?: sourceFileUri)
+                val uri = SamoDownloadFolder(reactContext.contentResolver, Uri.parse(parentTreeUri))
+                    .put(source, fileName, mimeType)
+                promise.resolve(uri.toString())
             } catch (error: Exception) {
-                // Best-effort cleanup of any partially-written destination so
-                // the SD card doesn't accumulate half-written files.
-                if (createdUri != null) {
-                    try {
-                        DocumentsContract.deleteDocument(resolver, createdUri)
-                    } catch (_: Exception) {
-                        // ignore
-                    }
-                }
                 promise.reject("SAMO_FS_ERROR", error.message ?: "Copy failed", error)
             }
         }
@@ -275,14 +199,37 @@ class SamoFileSystemModule(
     fun listDownloadAudioFiles(treeUriString: String, promise: Promise) {
         ioExecutor.execute {
             try {
-                val treeUri = Uri.parse(treeUriString)
-                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val files = SamoDownloadFolder(reactContext.contentResolver, Uri.parse(treeUriString))
+                    .list { SamoDownloadFolder.isSong(it) || it == REGISTRY_SIDECAR_FILE_NAME }
                 val results = Arguments.createArray()
-                collectDownloadAudioFiles(reactContext.contentResolver, treeUri, treeDocId, results)
+                for (file in files) {
+                    val map = Arguments.createMap()
+                    map.putString("uri", file.uri.toString())
+                    map.putString("name", file.name)
+                    map.putDouble("size", file.size.toDouble())
+                    results.pushMap(map)
+                }
                 promise.resolve(results)
             } catch (error: Exception) {
                 promise.reject("SAMO_FS_ERROR", error.message ?: "Could not list folder", error)
             }
+        }
+    }
+
+    /** Says how many of [documentUris] it deleted. */
+    @ReactMethod
+    fun deleteDocuments(documentUris: ReadableArray, promise: Promise) {
+        ioExecutor.execute {
+            promise.resolve(
+                (0 until documentUris.size()).count { index ->
+                    runCatching {
+                        DocumentsContract.deleteDocument(
+                            reactContext.contentResolver,
+                            Uri.parse(documentUris.getString(index)),
+                        )
+                    }.getOrDefault(false)
+                },
+            )
         }
     }
 
@@ -368,48 +315,6 @@ class SamoFileSystemModule(
             }
         }
         return null
-    }
-
-    private fun collectDownloadAudioFiles(
-        resolver: ContentResolver,
-        treeUri: Uri,
-        documentId: String,
-        out: com.facebook.react.bridge.WritableArray,
-    ) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
-        val projection =
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-            )
-        val cursor = resolver.query(childrenUri, projection, null, null, null) ?: return
-        cursor.use {
-            val idIndex =
-                it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIndex =
-                it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIndex =
-                it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (it.moveToNext()) {
-                val childId = it.getString(idIndex) ?: continue
-                val name = it.getString(nameIndex) ?: continue
-                val mimeType = it.getString(mimeIndex) ?: ""
-                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    collectDownloadAudioFiles(resolver, treeUri, childId, out)
-                    continue
-                }
-                if (
-                    name.endsWith(".audio", ignoreCase = true) ||
-                        name == REGISTRY_SIDECAR_FILE_NAME
-                ) {
-                    val map = Arguments.createMap()
-                    map.putString("uri", DocumentsContract.buildDocumentUriUsingTree(treeUri, childId).toString())
-                    map.putString("name", name)
-                    out.pushMap(map)
-                }
-            }
-        }
     }
 
     private fun fileFromUri(uri: String): File {

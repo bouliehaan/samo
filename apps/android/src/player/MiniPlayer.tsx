@@ -136,7 +136,10 @@ export const MiniPlayer = memo(({
               (displayItem.initialPositionSeconds ?? 0) * 1000,
           );
     const title = displayMetadata.title || displayItem?.title || '';
-    const metadataLines = displayMetadata.lines;
+    const metadataLines =
+        playbackState.status === 'waiting_for_network' && playbackState.message
+            ? [title, playbackState.message]
+            : displayMetadata.lines;
     const miniBadgeProfile =
         displayItem?.source === 'music' ? getPlaybackQualityProfile(displayItem) : undefined;
 

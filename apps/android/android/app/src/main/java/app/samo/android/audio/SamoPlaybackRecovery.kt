@@ -3,20 +3,28 @@ package app.samo.android.audio
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
+import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 
 /**
- * Owns recovery from ExoPlayer errors. Knows the difference between four kinds
- * of failure and reacts to each at the source — the player no longer just
- * "retries five times then gives up", which was the band-aid behind every
- * "podcast died screen-off" / "queue stalled after a few tracks" report.
+ * Keeps something playing when what should be playing cannot.
  *
- * Failure taxonomy:
+ * Songs and podcast episodes do not fail when the link does: [SamoTrackStore]
+ * waits, and they go on by themselves. What is decided here is how long that
+ * wait may last before the music moves on to the next song in the queue that is
+ * already on the phone ([onPlayerState]).
+ *
+ * Everything else, radio and books, is read straight from the network, and for
+ * those this recovers from ExoPlayer's errors:
  *
  *  - **Auth (401/403)** — the stream token expired mid-track. Mint a new one
  *    via [SamoNativeStreamUrl], rewrite the URL, re-prepare from the saved
@@ -27,14 +35,16 @@ import androidx.media3.exoplayer.ExoPlayer
  *    interference). Quick exponential retry up to a small budget; the player
  *    usually wins on retry #1 once the radio stabilizes.
  *
- *  - **Network with the network DOWN** — pocketed podcast, dead spot. Don't
- *    burn any retries. Park as [Mode.WaitingForNetwork] and wait for
- *    [SamoNetworkMonitor] to fire `onAvailable`. Resume from the saved
- *    position the instant it does.
+ *  - **Network with the network DOWN** — dead spot. Don't burn any retries.
+ *    Park as [Mode.WaitingForNetwork] until the phone is on a network again,
+ *    looking every so often in case the server was what went away. Resume from
+ *    the saved position.
  *
  *  - **Container / parse errors** — the response was not what we expected.
  *    Try the HLS-relabel rescue once; if that also fails, bubble to the user.
  *    Retrying a malformed body doesn't fix anything.
+ *
+ * A song the server refuses, or one that will not decode, is passed over.
  *
  * The recovery layer owns no state visible to JS. It decides what to do and
  * calls back into the [Host] to apply the decision. The engine is what JS
@@ -43,7 +53,6 @@ import androidx.media3.exoplayer.ExoPlayer
 internal class SamoPlaybackRecovery(
     private val context: Context,
     private val mainHandler: Handler,
-    private val networkMonitor: SamoNetworkMonitor,
     private val host: Host,
 ) {
     enum class Mode {
@@ -113,20 +122,122 @@ internal class SamoPlaybackRecovery(
     /** True when the engine asked us to park because the network is gone. */
     private var parkedWaitingForNetwork = false
 
-    private val networkListener = SamoNetworkMonitor.Listener {
-        if (!parkedWaitingForNetwork) return@Listener
-        val player = pendingPlayerRef ?: return@Listener
-        Log.i("SamoAudio", "network restored — resuming parked playback")
-        parkedWaitingForNetwork = false
-        retryFromSavedPosition(player)
+    private val networkListener: () -> Unit = {
+        mainHandler.post { if (parkedWaitingForNetwork) retryParked() }
     }
 
     /** Tracks the player ExoPlayer instance for the network-monitor wake-up. */
     private var pendingPlayerRef: ExoPlayer? = null
 
     init {
-        networkMonitor.addListener(networkListener)
+        SamoServerAddress.addListener(networkListener)
     }
+
+    // ---------------- Waiting for bytes ----------------
+
+    /** Since when the player has been waiting for audio. 0: it is not. */
+    private var bufferingSince = 0L
+
+    /** How long it had already waited earlier in the same song. */
+    private var bufferedBeforeMs = 0L
+    private var bufferingItemId: String? = null
+    private var passedOver = 0
+    private var shownWhileBuffering = Mode.Normal
+
+    private val bufferingCheck = Runnable { pendingPlayerRef?.let(::checkBuffering) }
+
+    /** Called on every change of the player's state or current item. */
+    fun onPlayerState(player: ExoPlayer) {
+        pendingPlayerRef = player
+        val now = SystemClock.elapsedRealtime()
+        val itemId = player.currentMediaItem?.mediaId
+        if (itemId != bufferingItemId) {
+            bufferingItemId = itemId
+            bufferedBeforeMs = 0
+            if (bufferingSince != 0L) bufferingSince = now
+        }
+        val buffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        if (buffering && bufferingSince == 0L) {
+            bufferingSince = now
+            shownWhileBuffering = Mode.Normal
+            mainHandler.postDelayed(bufferingCheck, BUFFERING_CHECK_MS)
+        } else if (!buffering && bufferingSince != 0L) {
+            bufferedBeforeMs += now - bufferingSince
+            bufferingSince = 0L
+            mainHandler.removeCallbacks(bufferingCheck)
+            if (shownWhileBuffering != Mode.Normal && player.playerError == null) {
+                host.applyRecoveryMode(Mode.Normal)
+            }
+        }
+    }
+
+    private fun checkBuffering(player: ExoPlayer) {
+        if (bufferingSince == 0L) return
+        val thisTime = SystemClock.elapsedRealtime() - bufferingSince
+        val item = player.currentMediaItem
+        val awaitsServer = item != null && SamoTracks.awaitsServer(context, item)
+        val noLink = awaitsServer && (
+            !SamoNetworkMonitor.isOnline(context) ||
+                SamoTracks.store(context).silentForMs() >= SILENT_LINK_MS
+        )
+        val tooSlow = bufferedBeforeMs + thisTime >= SLOW_LINK_MS
+        if ((noLink || tooSlow) && skipTo(player, onThePhone = true)) return
+        if (thisTime >= GIVE_UP_WAITING_MS) {
+            // The player keeps the phone awake for as long as it wants to play.
+            Log.i("SamoAudio", "nothing to play for ${thisTime / 60_000} min; pausing")
+            player.pause()
+            return
+        }
+        // Nothing else to play. It goes on by itself; say what it waits for.
+        val mode = if (noLink) Mode.WaitingForNetwork else Mode.Normal
+        if (mode != shownWhileBuffering) {
+            shownWhileBuffering = mode
+            host.applyRecoveryMode(mode)
+        }
+        mainHandler.postDelayed(bufferingCheck, BUFFERING_CHECK_MS)
+    }
+
+    /**
+     * Goes on with the next song in the queue that can be played: one that is
+     * [onThePhone], from the top again if need be, or else any the server has not
+     * refused. Music only; nobody wants the middle of a podcast to turn into
+     * another one.
+     */
+    private fun skipTo(player: ExoPlayer, onThePhone: Boolean): Boolean {
+        if (host.currentSource?.source != "music") return false
+        val timeline = player.currentTimeline
+        if (passedOver >= timeline.windowCount) return false
+        val goRound = onThePhone || player.repeatMode == Player.REPEAT_MODE_ALL
+        val repeat = if (goRound) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+        val window = Timeline.Window()
+        var index = player.currentMediaItemIndex
+        for (step in 1 until timeline.windowCount) {
+            index = timeline.getNextWindowIndex(index, repeat, false)
+            if (index == C.INDEX_UNSET) return false
+            val item = timeline.getWindow(index, window).mediaItem
+            val key = SamoTrackKey.parse(item.localConfiguration?.customCacheKey) ?: continue
+            val playable = if (onThePhone) {
+                SamoTracks.localUri(context, key) != null
+            } else {
+                !SamoTracks.isRefused(context, key)
+            }
+            if (!playable) continue
+            passedOver++
+            Log.i("SamoAudio", "cannot play ${player.currentMediaItem?.mediaId}; on to index=$index")
+            if (onThePhone) {
+                Toast.makeText(context, "No connection. Playing what’s on this phone.", Toast.LENGTH_SHORT).show()
+            }
+            dropPendingRetry()
+            parkedWaitingForNetwork = false
+            host.applyRecoveryMode(Mode.Normal)
+            player.seekTo(index, 0L)
+            player.prepare()
+            return true
+        }
+        return false
+    }
+
+    // ---------------- Errors ----------------
 
     /**
      * Called by the engine from its `onPlayerError` listener. Returns true if
@@ -168,7 +279,11 @@ internal class SamoPlaybackRecovery(
 
         // 3) Network class — branch on whether the network is actually up.
         if (error.errorCode in networkClassErrorCodes || isProbablyNetworkClass(error)) {
-            if (!networkMonitor.isOnline()) {
+            if (isRefusal(error) && skipTo(resolvedPlayer, onThePhone = false)) return true
+            if (!SamoNetworkMonitor.isOnline(context)) {
+                // Songs wait for the link without failing, so what failed is this
+                // song's own file. The others do not need the network either.
+                if (skipTo(resolvedPlayer, onThePhone = true)) return true
                 Log.i(
                     "SamoAudio",
                     "playback parked: waiting for network (${error.errorCodeName})",
@@ -179,13 +294,14 @@ internal class SamoPlaybackRecovery(
             return scheduleFastRetry(resolvedPlayer, error)
         }
 
-        return false
+        return skipTo(resolvedPlayer, onThePhone = false)
     }
 
     /** A successful play-through resets the budget; the next failure gets a
      *  fresh full set of attempts. */
     fun onPlaybackHealthy() {
         fastReconnectAttempts = 0
+        passedOver = 0
         authRetryUsedForMediaItem = null
         if (parkedWaitingForNetwork) {
             // Player started playing without going through our retry path —
@@ -196,8 +312,7 @@ internal class SamoPlaybackRecovery(
     }
 
     fun cancelPendingRetry() {
-        pendingRetry?.let { mainHandler.removeCallbacks(it) }
-        pendingRetry = null
+        dropPendingRetry()
         fastReconnectAttempts = 0
         // A user-driven action (play, resume, stop) is asking us to drop any
         // parked state. The network-restored listener will be a no-op until
@@ -205,15 +320,17 @@ internal class SamoPlaybackRecovery(
         parkedWaitingForNetwork = false
     }
 
-    fun release() {
-        cancelPendingRetry()
-        networkMonitor.removeListener(networkListener)
-        pendingPlayerRef = null
-        parkedWaitingForNetwork = false
+    private fun dropPendingRetry() {
+        pendingRetry?.let { mainHandler.removeCallbacks(it) }
+        pendingRetry = null
     }
 
-    /** True while a retry runnable is scheduled. */
-    fun hasPendingRetry(): Boolean = pendingRetry != null
+    fun release() {
+        cancelPendingRetry()
+        mainHandler.removeCallbacks(bufferingCheck)
+        SamoServerAddress.removeListener(networkListener)
+        pendingPlayerRef = null
+    }
 
     private fun handleAuthFailure(
         resolvedPlayer: ExoPlayer,
@@ -313,7 +430,7 @@ internal class SamoPlaybackRecovery(
     ): Boolean {
         val item = host.currentMediaItem ?: return false
         if (fastReconnectAttempts >= maxFastReconnectAttempts) {
-            if (networkMonitor.isOnline() && isProbablyNetworkClass(error)) {
+            if (isProbablyNetworkClass(error)) {
                 // The device's network is UP and the server keeps answering
                 // with an HTTP error (5xx from the Samo proxy — e.g. it can't
                 // reach the podcast CDN). Waiting for a network event would
@@ -327,10 +444,8 @@ internal class SamoPlaybackRecovery(
                 parkRecovery(Mode.Error)
                 return true
             }
-            // Connection-class failure with the network nominally "online" —
-            // could be a captive-portal-style false positive. Park as
-            // waiting-for-network; we'll retry the moment any new network
-            // event arrives, instead of looping noisily.
+            // On a network, but the server cannot be reached over it. Look again
+            // now and then, and at once when the phone changes networks.
             Log.i(
                 "SamoAudio",
                 "fast reconnect budget exhausted (${error.errorCodeName}); parking",
@@ -354,22 +469,46 @@ internal class SamoPlaybackRecovery(
             else -> 5_000L
         }
 
-        cancelPendingRetry()
         host.applyRecoveryMode(Mode.Recovering)
-        val retry = Runnable {
-            pendingRetry = null
-            if (host.currentMediaItem !== item) return@Runnable
-            prepareFromSavedPosition(resolvedPlayer, item, savedPositionMs)
+        retryLater(delayMs) {
+            if (host.currentMediaItem === item) {
+                prepareFromSavedPosition(resolvedPlayer, item, savedPositionMs)
+            }
         }
-        pendingRetry = retry
-        mainHandler.postDelayed(retry, delayMs)
         return true
     }
 
+    private fun retryLater(delayMs: Long, retry: () -> Unit) {
+        dropPendingRetry()
+        val runnable = Runnable {
+            pendingRetry = null
+            retry()
+        }
+        pendingRetry = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     private fun parkRecovery(mode: Mode) {
+        // Signed out, or refused: what is on the phone still plays.
+        if (mode == Mode.StaleAuth && pendingPlayerRef?.let { skipTo(it, onThePhone = true) } == true) {
+            return
+        }
         cancelPendingRetry()
         parkedWaitingForNetwork = mode == Mode.WaitingForNetwork
         host.applyRecoveryMode(mode)
+        if (parkedWaitingForNetwork) retryLater(PARKED_RETRY_MS, ::retryParked)
+    }
+
+    private fun retryParked() {
+        val player = pendingPlayerRef ?: return
+        // Paused while parked: it goes on when the user says so, not by itself.
+        if (!player.playWhenReady || !SamoNetworkMonitor.isOnline(context)) {
+            retryLater(PARKED_RETRY_MS, ::retryParked)
+            return
+        }
+        parkedWaitingForNetwork = false
+        dropPendingRetry()
+        retryFromSavedPosition(player)
     }
 
     private fun retryFromSavedPosition(resolvedPlayer: ExoPlayer) {
@@ -377,7 +516,7 @@ internal class SamoPlaybackRecovery(
         val savedPositionMs = computeSavedPositionMs(resolvedPlayer, item)
         Log.i(
             "SamoAudio",
-            "network restored — resuming ${host.currentSource?.source} at ${savedPositionMs}ms",
+            "trying again: ${host.currentSource?.source} at ${savedPositionMs}ms",
         )
         host.applyRecoveryMode(Mode.Recovering)
         prepareFromSavedPosition(resolvedPlayer, item, savedPositionMs)
@@ -405,7 +544,6 @@ internal class SamoPlaybackRecovery(
             resolvedPlayer.replaceMediaItem(currentIndex, item)
             resolvedPlayer.seekTo(currentIndex, savedPositionMs.coerceAtLeast(0L))
             resolvedPlayer.prepare()
-            resolvedPlayer.playWhenReady = true
         } else {
             resolvedPlayer.stop()
             resolvedPlayer.clearMediaItems()
@@ -414,7 +552,6 @@ internal class SamoPlaybackRecovery(
             if (savedPositionMs > 0) {
                 resolvedPlayer.seekTo(savedPositionMs)
             }
-            resolvedPlayer.playWhenReady = true
         }
         if (savedPositionMs > 0) {
             host.lastKnownPlaybackPositionMs = savedPositionMs
@@ -451,6 +588,12 @@ internal class SamoPlaybackRecovery(
         return httpCause.responseCode == 401 || httpCause.responseCode == 403
     }
 
+    /** The server answered, and the answer is that there is no such file. */
+    private fun isRefusal(error: PlaybackException): Boolean =
+        collectCauses(error)
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .any { it.responseCode == 404 || it.responseCode == 410 }
+
     private fun isProbablyNetworkClass(error: PlaybackException): Boolean {
         // ERROR_CODE_IO_BAD_HTTP_STATUS that isn't 401/403 — treat as transient
         // network/server (502/503 from a flaky reverse proxy is the canonical
@@ -467,5 +610,17 @@ internal class SamoPlaybackRecovery(
             yield(cursor)
             cursor = cursor.cause
         }
+    }
+
+    private companion object {
+        const val BUFFERING_CHECK_MS = 1_500L
+
+        /** A server woken from sleep can take this long over its first byte. */
+        const val SILENT_LINK_MS = 10_000L
+
+        /** Waited this long over one song, in all: the link cannot keep up. */
+        const val SLOW_LINK_MS = 20_000L
+        const val GIVE_UP_WAITING_MS = 30 * 60_000L
+        const val PARKED_RETRY_MS = 15_000L
     }
 }

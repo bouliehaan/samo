@@ -137,8 +137,7 @@ internal class SamoAudioEngine(
     }
   }
   private val outputRoutes = SamoOutputRoutes(reactContext, mainHandler)
-  private val networkMonitor = SamoNetworkMonitor(reactContext, mainHandler)
-  private val recovery = SamoPlaybackRecovery(reactContext, mainHandler, networkMonitor, this)
+  private val recovery = SamoPlaybackRecovery(reactContext, mainHandler, this)
   private lateinit var castManager: SamoCastSessionManager
 
   override val boundService: SamoPlaybackService?
@@ -199,15 +198,18 @@ internal class SamoAudioEngine(
   private val artworkFreshenRunnable = object : Runnable {
     override fun run() {
       if (!artworkFreshenActive) return
-      val claim = currentCredentialClaim
-      if (claim != null && !isCastActive()) {
-        SamoNativeStreamUrl.ensureFreshTokenAsync(reactContext, claim) { session ->
-          if (session != null) {
-            mainHandler.post { freshenCurrentArtworkFromCache(session) }
-          }
-        }
-      }
+      freshenCurrentArtwork()
       mainHandler.postDelayed(this, artworkFreshenIntervalMs)
+    }
+  }
+
+  private fun freshenCurrentArtwork() {
+    val claim = currentCredentialClaim
+    if (claim == null || isCastActive()) return
+    SamoNativeStreamUrl.ensureFreshTokenAsync(reactContext, claim) { session ->
+      if (session != null) {
+        mainHandler.post { freshenCurrentArtworkFromCache(session) }
+      }
     }
   }
 
@@ -260,7 +262,7 @@ internal class SamoAudioEngine(
 
   init {
     castManager = SamoCastSessionManager(reactContext, mainHandler, castExecutor, this)
-    networkMonitor.start()
+    SamoServerAddress.watch(reactContext)
     // Bind position + duration suppliers ONCE at engine construction; the
     // closures resolve the current player every tick through the binder so
     // they keep working across service re-binds. SamoProgressSync drives its
@@ -393,6 +395,15 @@ internal class SamoAudioEngine(
         } catch (error: Exception) {
           promise.reject("SAMO_CAST_ERROR", error.message, error)
         }
+        return@post
+      }
+
+      // A song or an episode finds its own address and token when it is opened,
+      // and may need neither: asking the server first made a downloaded song
+      // wait for a server that was out of reach.
+      if (SamoTrackKey.of(source) != null) {
+        playLocally(source, promise)
+        freshenCurrentArtwork()
         return@post
       }
 
@@ -553,6 +564,7 @@ internal class SamoAudioEngine(
       .setMediaMetadata(metadataBuilder.build())
       .setMimeType(mimeType)
       .setUri(Uri.parse(url))
+      .setCustomCacheKey(SamoTrackKey.of(item)?.toString())
       .build()
   }
 
@@ -607,6 +619,7 @@ internal class SamoAudioEngine(
         .setMediaMetadata(mediaMetadataBuilder.build())
         .setMimeType(mimeType)
         .setUri(Uri.parse(url))
+        .setCustomCacheKey(SamoTrackKey.of(source)?.toString())
         .build()
       val resolvedPlayer = service.ensurePlayer(requestHeaders)
       // The intended start position lives in a LOCAL. stop()/clearMediaItems()
@@ -754,6 +767,9 @@ internal class SamoAudioEngine(
         installListenersIfNeeded(resolvedPlayer)
         restoreNoisyHandlingNow(resolvedPlayer)
         resolvedPlayer.pause()
+        // Nothing to recover while paused; resume() takes it up again.
+        recovery.cancelPendingRetry()
+        engineMode = SamoPlaybackRecovery.Mode.Normal
         emitState("paused")
         promise.resolve(getStatusMap(resolvedPlayer, "paused"))
       }
@@ -778,6 +794,8 @@ internal class SamoAudioEngine(
         }
         installListenersIfNeeded(resolvedPlayer)
         restoreNoisyHandlingNow(resolvedPlayer)
+        // First: recovery goes on only for a player that is meant to play.
+        resolvedPlayer.playWhenReady = true
         val playerError = resolvedPlayer.playerError
         if (playerError != null) {
           if (recovery.handlePlayerError(resolvedPlayer, playerError)) {
@@ -791,7 +809,7 @@ internal class SamoAudioEngine(
           recovery.cancelPendingRetry()
           engineMode = SamoPlaybackRecovery.Mode.Normal
         }
-        resolvedPlayer.play()
+        if (resolvedPlayer.playbackState == Player.STATE_IDLE) resolvedPlayer.prepare()
         emitState("playing")
         promise.resolve(getStatusMap(resolvedPlayer, "playing"))
       }
@@ -1188,7 +1206,6 @@ internal class SamoAudioEngine(
       castManager.invalidate()
       outputRoutes.stopOutputRouteDiscovery()
       recovery.release()
-      networkMonitor.stop()
       engineMode = SamoPlaybackRecovery.Mode.Normal
       restoreNoisyHandlingNow(binder.boundService?.getCurrentPlayer())
       binder.clearOnInvalidate()
@@ -1247,6 +1264,10 @@ internal class SamoAudioEngine(
     playerListenersInstalledOn = player
 
     player.addListener(object : Player.Listener {
+      override fun onEvents(player: Player, events: Player.Events) {
+        if (!isCastActive()) recovery.onPlayerState(player as ExoPlayer)
+      }
+
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         // Drive the foreground UI ticker off the real playback edge.
         setPositionTickerWanted(isPlaying && !isCastActive())
@@ -1264,7 +1285,7 @@ internal class SamoAudioEngine(
           // and drop any sticky recovery override (waiting_for_network etc.).
           recovery.onPlaybackHealthy()
           if (engineMode != SamoPlaybackRecovery.Mode.Normal) {
-            engineMode = SamoPlaybackRecovery.Mode.Normal
+            applyRecoveryMode(SamoPlaybackRecovery.Mode.Normal)
           }
           scheduleNoisyHandlingRestore(player, currentSessionId, 750L)
         }
@@ -1296,6 +1317,13 @@ internal class SamoAudioEngine(
           return
         }
         emitState(if (isPlaying) "playing" else getCurrentStatus(player))
+      }
+
+      override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        // Paused or played from the lock screen before there was any sound:
+        // isPlaying was false and still is, so nothing else says so.
+        if (isCastActive() || player.playbackState == Player.STATE_READY) return
+        emitState(getCurrentStatus(player))
       }
 
       override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1930,6 +1958,10 @@ internal class SamoAudioEngine(
     val item = queue.items.getOrNull(index) ?: return false
     queue.index = index
     val commandId = ++playCommandSequence
+    if (SamoTrackKey.of(item) != null) {
+      playMirroredItem(item)
+      return true
+    }
     startQueueItemRefresh(index, item, commandId, attempt = 1)
     return true
   }
@@ -1993,11 +2025,16 @@ internal class SamoAudioEngine(
         }
 
         activeQueue.items[index] = HashMap(refreshedItem)
-        val playSource = SamoBridgeMapCopier.toWritableMap(HashMap(refreshedItem))
-        playSource.putString("sessionId", currentSessionId ?: UUID.randomUUID().toString())
-        playLocally(playSource, SamoNoOpPromise)
+        playMirroredItem(refreshedItem)
       }
     }
+  }
+
+  private fun playMirroredItem(item: HashMap<String, Any?>) {
+    val playSource = SamoBridgeMapCopier.toWritableMap(HashMap(item))
+    playSource.putString("sessionId", currentSessionId ?: UUID.randomUUID().toString())
+    playLocally(playSource, SamoNoOpPromise)
+    freshenCurrentArtwork()
   }
 
   private fun getDetachedStatusMap(status: String): WritableMap {
@@ -2058,17 +2095,22 @@ internal class SamoAudioEngine(
     // the engine is parked WAITING_FOR_NETWORK / STALE_AUTH, that's what JS
     // needs to see — the player itself might be in STATE_IDLE or STATE_READY,
     // but neither of those tells the user *why* nothing is playing.
+    // Paused is paused, also while there is nothing to play yet. Called
+    // "buffering", it left the button a spinner whose tap paused once more.
+    val wantsToPlay = resolvedPlayer.playWhenReady
     when (engineMode) {
-      SamoPlaybackRecovery.Mode.WaitingForNetwork -> return "waiting_for_network"
+      SamoPlaybackRecovery.Mode.WaitingForNetwork ->
+        return if (wantsToPlay) "waiting_for_network" else "paused"
       SamoPlaybackRecovery.Mode.StaleAuth -> return "stale_auth"
       SamoPlaybackRecovery.Mode.Recovering -> return "buffering"
       SamoPlaybackRecovery.Mode.Error -> return "error"
       SamoPlaybackRecovery.Mode.Normal -> {} // fall through to player state
     }
     return when (resolvedPlayer.playbackState) {
-      Player.STATE_BUFFERING -> "buffering"
+      Player.STATE_BUFFERING -> if (wantsToPlay) "buffering" else "paused"
       Player.STATE_ENDED -> "ended"
-      Player.STATE_IDLE -> "idle"
+      Player.STATE_IDLE ->
+        if (resolvedPlayer.playerError != null && !wantsToPlay) "paused" else "idle"
       Player.STATE_READY -> if (resolvedPlayer.isPlaying) "playing" else "paused"
       else -> "idle"
     }
@@ -2076,7 +2118,10 @@ internal class SamoAudioEngine(
 
   override fun applyRecoveryMode(mode: SamoPlaybackRecovery.Mode) {
     engineMode = mode
-    binder.boundService?.setRecoveryActive(mode == SamoPlaybackRecovery.Mode.Recovering)
+    binder.boundService?.setRecoveryActive(
+      mode == SamoPlaybackRecovery.Mode.Recovering ||
+        mode == SamoPlaybackRecovery.Mode.WaitingForNetwork,
+    )
     // Push the new sticky status to JS right away — emitState picks up the
     // override via getCurrentStatus() when no explicit status is supplied.
     emitState(null)
@@ -2187,8 +2232,12 @@ internal class SamoAudioEngine(
       }
     val duration = resolvedPlayer.duration
 
+    val reported = status ?: getCurrentStatus(resolvedPlayer)
     map.putString("sessionId", currentSessionId)
-    map.putString("status", status ?: getCurrentStatus(resolvedPlayer))
+    map.putString("status", reported)
+    if (reported == "waiting_for_network") {
+      map.putString("message", "Waiting for a connection to your server")
+    }
     map.putDouble("positionMs", resolvedPlayer.currentPosition.toDouble())
     map.putDouble("durationMs", if (duration == C.TIME_UNSET) -1.0 else duration.toDouble())
     map.putBoolean("isPlaying", resolvedPlayer.isPlaying)
