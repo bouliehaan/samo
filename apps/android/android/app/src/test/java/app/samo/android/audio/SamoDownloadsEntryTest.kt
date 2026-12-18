@@ -33,6 +33,25 @@ class SamoDownloadsEntryTest {
     )
 
     @Test
+    fun `a finished file that lost its bytes is not a download`() {
+        val file = java.io.File.createTempFile("samo", ".audio")
+        try {
+            // What a phone that lost power before its disk caught up keeps.
+            assertFalse(SamoDownloads.holds(file, 4))
+            file.writeBytes(byteArrayOf(1, 2, 3))
+            assertFalse(SamoDownloads.holds(file, 4))
+            file.writeBytes(byteArrayOf(1, 2, 3, 4))
+            assertTrue(SamoDownloads.holds(file, 4))
+            // A row that never knew its size.
+            assertTrue(SamoDownloads.holds(file, null))
+            file.delete()
+            assertFalse(SamoDownloads.holds(file, null))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun `a download names its server by connection key`() {
         val claim = entry().credentialClaim
         assertEquals("samo:srv-1", claim.connectionKey)

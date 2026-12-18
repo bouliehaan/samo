@@ -14,6 +14,7 @@ import { useStoreSelector } from '../state/use-store-selector';
 import { enterTvScope, focusTvControl } from './TvControls';
 import { setTvPlacementZone, shouldTvZoneTakeFocus } from './tv-focus';
 import { selectTvPage, type TvPage } from './tv-navigation';
+import { describeError } from '../utils/error-message';
 
 /**
  * What a press on the TV does beyond the shared handlers: it says so. A phone
@@ -59,9 +60,7 @@ export const useTvToast = (): TvToast => useStoreSelector(subscribeToast, getToa
 
 const showTvFailure = (reason: unknown): void => {
     showTvToast(
-        reason instanceof Error && reason.message
-            ? reason.message
-            : 'Something went wrong. Please try again.',
+        describeError(reason, 'Something went wrong. Please try again.'),
     );
 };
 

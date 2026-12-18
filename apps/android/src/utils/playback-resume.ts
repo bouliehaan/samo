@@ -16,14 +16,17 @@ import {
     type LoadedPlaybackProgress,
     loadCurrentPlaybackProgress,
 } from '../services/playback-progress';
+import { samoFetch } from '../services/samo-fetch';
+import { isOfflineNow } from '../state/network-state';
 import { type AndroidPlaybackState } from '../types/playback';
 
-import { getNativeResumeProgress } from './native-resume';
+import { getNativeResumeProgress, type SamoResumeKind } from './native-resume';
 import { isSamoAudiobookPlayback } from './samo-audiobook-playback';
 
-const samoFetch: typeof fetch = (url, init) => fetch(url, init);
-
-/** Resume from the live playhead when restarting the same item after a blip. */
+/**
+ * Where to start `item`, in seconds from the start of its own stream: resume
+ * from the live playhead when restarting the same item after a blip.
+ */
 export const getResumePositionSeconds = (
     item: MobilePlayableAudio,
     playbackState: AndroidPlaybackState,
@@ -33,25 +36,23 @@ export const getResumePositionSeconds = (
         playbackState.status === 'error' ||
         playbackState.status === 'buffering';
 
-    // Audiobooks keep the per-file origin guard: a multi-file book carries a
-    // book-global progressOffsetSeconds per file, so a playhead may only be
-    // reused when the origin matches (same file). Podcasts no longer do this —
-    // they stream whole now (progressOffsetSeconds 0) and fall through to the
-    // generic playhead reuse below, exactly like music.
+    // A book file's playhead counts from the start of the stream that is open,
+    // which sits at `progressOffsetSeconds` on the book's timeline: the file's
+    // own start, or a later second when the server opened an MP3 mid-file. So
+    // the live playhead goes through book time to count from `item`'s start.
     if (isSamoAudiobookPlayback(item)) {
-        const streamOrigin = item.progressOffsetSeconds ?? 0;
-        const currentOrigin =
-            playbackState.status !== 'idle'
-                ? (playbackState.item.progressOffsetSeconds ?? 0)
-                : streamOrigin;
-
         if (
             canReusePlayhead &&
             playbackState.item.id === item.id &&
-            Math.abs(currentOrigin - streamOrigin) < 2 &&
             (playbackState.positionMs ?? 0) > 0
         ) {
-            return Math.floor((playbackState.positionMs ?? 0) / 1000);
+            const bookSeconds =
+                (playbackState.item.progressOffsetSeconds ?? 0) +
+                (playbackState.positionMs ?? 0) / 1000;
+            const seconds = Math.floor(bookSeconds - (item.progressOffsetSeconds ?? 0));
+            if (seconds > 0) {
+                return seconds;
+            }
         }
 
         // Not reusing the LIVE playhead (e.g. returning to the book from radio, or
@@ -129,6 +130,34 @@ export const withoutResumePosition = (item: MobilePlayableAudio): MobilePlayable
 };
 
 /**
+ * A book file's item counted from the start of the file. An item handed back
+ * from a session (the one playing, a recovery) may describe an MP3 stream the
+ * server opened mid-file: its `progressOffsetSeconds` is where that stream
+ * starts on the book's timeline, and its start position counts from there. The
+ * queue slot for the same file counts from the file's own start.
+ */
+export const rebaseAudiobookItemToFile = (
+    item: MobilePlayableAudio,
+    slot: MobilePlayableAudio | undefined,
+): MobilePlayableAudio => {
+    if (!isSamoAudiobookPlayback(item) || !slot || slot.id !== item.id) {
+        return item;
+    }
+    const fileStart = slot.progressOffsetSeconds ?? 0;
+    const streamStart = item.progressOffsetSeconds ?? 0;
+    if (streamStart === fileStart) {
+        return item;
+    }
+    const { initialPositionSeconds, ...rest } = item;
+    const seconds = streamStart - fileStart + (initialPositionSeconds ?? 0);
+    return {
+        ...rest,
+        ...(seconds > 0 ? { initialPositionSeconds: seconds } : {}),
+        progressOffsetSeconds: fileStart,
+    };
+};
+
+/**
  * Merge a session-prepared playable back into its durable queue slot WITHOUT
  * the session's transient start position.
  *
@@ -147,14 +176,30 @@ export const mergePreparedQueueItem = (
     original: MobilePlayableAudio,
     prepared: MobilePlayableAudio,
 ): MobilePlayableAudio => {
-    if (prepared.initialPositionSeconds === original.initialPositionSeconds) {
+    if (
+        prepared.initialPositionSeconds === original.initialPositionSeconds &&
+        prepared.progressOffsetSeconds === original.progressOffsetSeconds
+    ) {
         return prepared;
     }
-
-    const { initialPositionSeconds: _transient, ...rest } = prepared;
-    return original.initialPositionSeconds !== undefined
-        ? { ...rest, initialPositionSeconds: original.initialPositionSeconds }
-        : rest;
+    // Where the session's stream starts is the session's too: an MP3 the server
+    // opened mid-file must not move the file's own start in the queue, which
+    // every seek and file step of the book is measured against.
+    const { initialPositionSeconds: _transient, progressOffsetSeconds: _origin, ...rest } =
+        prepared;
+    // Its address too, which asks the server for that mid-file start.
+    const originMoved =
+        (prepared.progressOffsetSeconds ?? 0) !== (original.progressOffsetSeconds ?? 0);
+    return {
+        ...rest,
+        ...(originMoved ? { url: original.url } : {}),
+        ...(original.initialPositionSeconds !== undefined
+            ? { initialPositionSeconds: original.initialPositionSeconds }
+            : {}),
+        ...(original.progressOffsetSeconds !== undefined
+            ? { progressOffsetSeconds: original.progressOffsetSeconds }
+            : {}),
+    };
 };
 
 export interface ResumeProgress {
@@ -192,21 +237,90 @@ export const fresherResumeProgress = (
         : fromServer;
 };
 
-/** Reload samo/ABS long-form progress before starting a stream URL (URLs do not carry position). */
-export const refreshPlayableResumeFromServer = async (
+/**
+ * How long a tap may wait on the server-progress overlay before playing
+ * without it. The overlay is a nicety (cross-device resume); the tap is the
+ * job. An unbounded wait here is what made episode taps look completely dead
+ * while the server was slow — and the queued-up dead taps then replayed in a
+ * burst once it recovered. 4s was tuned assuming a LAN box; a samo Server
+ * reached over the internet (Cloudflare Tunnel) can legitimately take longer
+ * than that to answer, which silently dropped the resume position far more
+ * often than a slow-but-healthy server should. 8s matches the interactive
+ * budget already used for login (`AUTH_REQUEST_TIMEOUT_MS`) — still bounded,
+ * just no longer tuned for LAN-only latency.
+ */
+export const RESUME_REFRESH_TIMEOUT_MS = 8000;
+
+/**
+ * The same budget when the item is on the phone: the sound is here, and only
+ * a spot another device saved can be missed by not waiting.
+ */
+export const LOCAL_RESUME_REFRESH_TIMEOUT_MS = 1500;
+
+/** [promise]'s answer, or [fallback] after [ms] or when it fails. */
+const withinMs = async <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise.catch(() => fallback),
+            new Promise<T>((resolve) => {
+                timer = setTimeout(() => resolve(fallback), Math.max(0, ms));
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
+    }
+};
+
+/**
+ * Where a book or an episode was left: the server's record and the phone's
+ * own journal, read side by side, the later one winning. The server gets
+ * until [deadline], and is not asked at all offline or signed out; the
+ * journal answers either way. A slow or absent server used to cost both the
+ * wait and the spot: it was asked first, and running out of time dropped the
+ * journal's answer with it.
+ */
+const readSavedProgress = async (
+    readServer: (() => Promise<LoadedPlaybackProgress | null>) | null,
+    kind: SamoResumeKind,
+    targetId: string,
+    deadline: number,
+): Promise<ResumeProgress | null> => {
+    const local = getNativeResumeProgress(kind, targetId);
+    const server =
+        readServer && !isOfflineNow()
+            ? await withinMs(readServer(), deadline - Date.now(), null)
+            : null;
+    return fresherResumeProgress(server, await local);
+};
+
+/**
+ * Reload long-form progress before starting an item (stream URLs do not carry
+ * position). The server gets [serverBudgetMs] to answer: a tap is waiting.
+ * Never fails: without an answer the item keeps its own start.
+ */
+export const refreshPlayableResumeFromServer = (
     item: MobilePlayableAudio,
     serverConnection: ServerAuthenticationResult | null,
+    serverBudgetMs: number = RESUME_REFRESH_TIMEOUT_MS,
+): Promise<MobilePlayableAudio> =>
+    applySavedProgress(item, serverConnection, serverBudgetMs).catch(() => item);
+
+const applySavedProgress = async (
+    item: MobilePlayableAudio,
+    serverConnection: ServerAuthenticationResult | null,
+    serverBudgetMs: number,
 ): Promise<MobilePlayableAudio> => {
     if (item.source !== 'podcast' && item.source !== 'audiobook') {
         return item;
     }
 
+    const deadline = Date.now() + serverBudgetMs;
     const authentication = findServerAuthenticationForSource(serverConnection, {
         id: item.contentSourceId,
     });
-    if (!authentication) {
-        return item;
-    }
 
     if (item.source === 'podcast') {
         const episodeId = parsePodcastPlaybackEpisodeId(item.id);
@@ -215,11 +329,13 @@ export const refreshPlayableResumeFromServer = async (
             return item;
         }
 
-        // A failed server read (null) leaves the native local resume cache, so
-        // a transient LAN outage can't restart the episode at 0.
-        const progress = fresherResumeProgress(
-            await loadCurrentPlaybackProgress(authentication, showId, episodeId),
-            await getNativeResumeProgress('podcast-episode', episodeId),
+        const progress = await readSavedProgress(
+            authentication
+                ? () => loadCurrentPlaybackProgress(authentication, showId, episodeId)
+                : null,
+            'podcast-episode',
+            episodeId,
+            deadline,
         );
         const resumeSeconds = progress
             ? resolveLongFormResumeSeconds({
@@ -229,9 +345,16 @@ export const refreshPlayableResumeFromServer = async (
               })
             : 0;
         if (resumeSeconds > 0) {
-            const streamToken = await ensureSamoStreamToken(authentication, samoFetch).catch(
-                () => undefined,
-            );
+            if (!authentication) {
+                return withResumePosition(item, resumeSeconds);
+            }
+            const streamToken = isOfflineNow()
+                ? undefined
+                : await withinMs(
+                      ensureSamoStreamToken(authentication, samoFetch),
+                      deadline - Date.now(),
+                      undefined,
+                  );
             return applySamoPodcastStreamResume(item, resumeSeconds, authentication, streamToken);
         }
         // Nothing to resume to — most often because the episode is FINISHED.
@@ -261,12 +384,11 @@ export const refreshPlayableResumeFromServer = async (
     // restart the entire book. See MobilePlayableAudio.timelineDurationSeconds.
     const bookDurationSeconds = item.timelineDurationSeconds ?? item.durationSeconds;
 
-    // A failed server read (null) leaves the native local resume cache, so a
-    // transient LAN outage can't restart the book at 0 (which then overwrote
-    // the good server position).
-    const progress = fresherResumeProgress(
-        await loadCurrentPlaybackProgress(authentication, itemId),
-        await getNativeResumeProgress('audiobook', itemId),
+    const progress = await readSavedProgress(
+        authentication ? () => loadCurrentPlaybackProgress(authentication, itemId) : null,
+        'audiobook',
+        itemId,
+        deadline,
     );
     const resumeSeconds = progress
         ? resolveLongFormResumeSeconds({
@@ -276,7 +398,15 @@ export const refreshPlayableResumeFromServer = async (
           })
         : 0;
     if (resumeSeconds > 0) {
-        return withResumePosition(item, resumeSeconds);
+        // The saved spot is a second of the BOOK; the item's start counts from
+        // the start of its own stream. A spot in another file of the book says
+        // nothing about where in this one to start.
+        const seconds = resumeSeconds - (item.progressOffsetSeconds ?? 0);
+        const fileSeconds = item.durationSeconds;
+        if (seconds < 0 || (fileSeconds !== undefined && seconds >= fileSeconds)) {
+            return item;
+        }
+        return seconds > 0 ? withResumePosition(item, seconds) : withoutResumePosition(item);
     }
     // Same asymmetry as the episode path above: "finished" from either source
     // clears a stale resume, but no answer at all is silence and must leave
@@ -284,43 +414,4 @@ export const refreshPlayableResumeFromServer = async (
     return progress ? withoutResumePosition(item) : item;
 };
 
-export const shouldAutoRecoverPlayback = (source: MobilePlayableAudio['source'] | undefined) =>
-    source === 'podcast' || source === 'audiobook' || source === 'music';
 
-/**
- * How long a tap may wait on the server-progress overlay before playing
- * without it. The overlay is a nicety (cross-device resume); the tap is the
- * job. An unbounded wait here is what made episode taps look completely dead
- * while the server was slow — and the queued-up dead taps then replayed in a
- * burst once it recovered. 4s was tuned assuming a LAN box; a samo Server
- * reached over the internet (Cloudflare Tunnel) can legitimately take longer
- * than that to answer, which silently dropped the resume position far more
- * often than a slow-but-healthy server should. 8s matches the interactive
- * budget already used for login (`AUTH_REQUEST_TIMEOUT_MS`) — still bounded,
- * just no longer tuned for LAN-only latency.
- */
-export const RESUME_REFRESH_TIMEOUT_MS = 8000;
-
-/** [refreshPlayableResumeFromServer] with a hard time budget — resolves the
- *  item unchanged when the server can't answer in time. */
-export const refreshPlayableResumeFromServerBounded = async (
-    item: MobilePlayableAudio,
-    serverConnection: ServerAuthenticationResult | null,
-    timeoutMs: number = RESUME_REFRESH_TIMEOUT_MS,
-): Promise<MobilePlayableAudio> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-        return await Promise.race([
-            refreshPlayableResumeFromServer(item, serverConnection),
-            new Promise<MobilePlayableAudio>((resolve) => {
-                timer = setTimeout(() => resolve(item), timeoutMs);
-            }),
-        ]);
-    } catch {
-        return item;
-    } finally {
-        if (timer !== undefined) {
-            clearTimeout(timer);
-        }
-    }
-};

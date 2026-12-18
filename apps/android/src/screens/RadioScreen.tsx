@@ -48,6 +48,7 @@ import {
 import { EmptyServerBackedScreen } from './EmptyServerBackedScreen';
 import { useVisibleHomeContentState } from '../hooks/use-visible-home-content';
 import { useVisibleRecentItems } from '../hooks/use-visible-recent-items';
+import { describeError } from '../utils/error-message';
 
 export const RadioScreen = memo(({
     onAddStation,
@@ -390,7 +391,7 @@ const AddRadioStationModal = ({
         } catch (error) {
             if (isMounted.current) {
                 const message =
-                    error instanceof Error ? error.message : 'Could not select the thumbnail image.';
+                    describeError(error, 'Could not select the thumbnail image.');
                 if (message.toLowerCase().includes('cancel')) {
                     return;
                 }
@@ -435,7 +436,7 @@ const AddRadioStationModal = ({
             if (isMounted.current) {
                 setStatus({
                     kind: 'error',
-                    message: error instanceof Error ? error.message : 'Could not add radio station.',
+                    message: describeError(error, 'Could not add radio station.'),
                 });
             }
         }

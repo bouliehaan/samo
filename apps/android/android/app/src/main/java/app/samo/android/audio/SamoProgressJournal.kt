@@ -22,14 +22,17 @@ import java.io.File
  * SENT entries evicted first; unsent entries are never dropped). Written
  * atomically (temp + rename).
  *
- * NOT thread-safe by design — every method runs on [SamoProgressSync]'s single
- * write thread, which serializes writes, replay, and resume reads.
+ * NOT thread-safe by design — every method runs on [SamoProgressSync]'s journal
+ * thread, which serializes writes, replay, and resume reads (and never waits on
+ * the network: the PATCHes go out from another thread).
  */
 internal class SamoProgressJournal(private val file: File) {
     private val entries = LinkedHashMap<String, PendingWrite>()
     private var loaded = false
 
     data class PendingWrite(
+        /** The key the item's server is filed under; null in older entries. */
+        val connectionKey: String? = null,
         val serverUrl: String,
         val bearer: String,
         val kind: String,
@@ -54,11 +57,12 @@ internal class SamoProgressJournal(private val file: File) {
     }
 
     /** Mark the latest write for an item acked — keep it as the resume value. */
-    fun markSent(kind: String, targetId: String) {
+    /** Only the write stamped [updatedAtMs]: a newer one has not been sent yet. */
+    fun markSent(kind: String, targetId: String, updatedAtMs: Long) {
         ensureLoaded()
         val key = "$kind:$targetId"
         val existing = entries[key] ?: return
-        if (existing.unsent) {
+        if (existing.unsent && existing.updatedAtMs == updatedAtMs) {
             entries[key] = existing.copy(unsent = false)
             persist()
         }
@@ -101,6 +105,7 @@ internal class SamoProgressJournal(private val file: File) {
             for (i in 0 until array.length()) {
                 val o = array.getJSONObject(i)
                 val entry = PendingWrite(
+                    connectionKey = o.optString("connectionKey").takeIf { it.isNotBlank() },
                     serverUrl = o.getString("serverUrl"),
                     bearer = o.getString("bearer"),
                     kind = o.getString("kind"),
@@ -129,6 +134,7 @@ internal class SamoProgressJournal(private val file: File) {
             val array = JSONArray()
             for (entry in entries.values) {
                 val o = JSONObject()
+                entry.connectionKey?.let { o.put("connectionKey", it) }
                 o.put("serverUrl", entry.serverUrl)
                 o.put("bearer", entry.bearer)
                 o.put("kind", entry.kind)

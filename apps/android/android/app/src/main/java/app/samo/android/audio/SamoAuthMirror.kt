@@ -1,38 +1,30 @@
 package app.samo.android.audio
 
 import android.content.Context
+import android.util.AtomicFile
 import android.util.Log
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.bridge.ReadableArray
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
 
 /**
- * Kotlin-readable mirror of the JS-side Samo server connections. The
- * Phase 5 background catalog sync needs `{type, url, credential}` to mint
- * stream tokens + hit the delta endpoints; that data lives in expo-secure-
- * store on the JS side, which Kotlin can't decrypt without re-implementing
- * the entire encrypt path. Instead, JS calls [save] every time the
- * connection list changes, and we cache a plaintext JSON copy under
- * `filesDir`.
+ * Native's copy of the session the app is signed in with.
  *
- * Security profile: the file is in the app-sandboxed `filesDir`, so it's
- * only readable by this app process — the same threat boundary the
- * Phase 1/2-LITE queue payload already crosses (queue items carry the
- * bearer token unencrypted so SamoNativeStreamUrl can mint fresh tokens
- * for auto-advance). Storing it here for the BG sync is no worse.
+ * Playback, downloads and the catalog sync go on with the screens closed, and
+ * JS keeps its session in SecureStore, which nothing here can decrypt. So JS
+ * hands it over on every sign-in and every launch, and it is kept as plain JSON
+ * in the app's private files.
  *
  * It is also native's only answer to "which sessions does this device hold
- * right now?", which everything that stored a credential for later asks
- * before using it ([SamoSessionCredentials]). That makes a missing file mean
- * something: JS writes the mirror on every sign-in and on every launch that
- * has a session, and deletes it on every sign-out, so no file is signed out,
- * not "unknown".
+ * right now?", which everything that stored a credential for later asks before
+ * using it ([SamoSessionCredentials]). That makes a missing file mean something:
+ * it is deleted on every sign-out, so no file is signed out, not "unknown".
  */
 internal object SamoAuthMirror {
     private const val TAG = "SamoAuthMirror"
@@ -40,34 +32,21 @@ internal object SamoAuthMirror {
 
     data class Connection(
         val type: String,
+        /** The address in use, one of [addresses]. */
         val url: String,
         val credential: String,
-        val ndCredential: String?,
-        /**
-         * The key JS files this connection's local state under, pushed verbatim.
-         *
-         * The sync used to derive its own key as `type:url`, which agreed with
-         * JS only by coincidence — and stopped agreeing the moment a server was
-         * reachable at more than one address. Every row this engine writes is
-         * read back by JS under ITS key, so the key has to travel with the
-         * connection rather than be re-derived from a field that can change.
-         * Null for a mirror written by an older build; see [key].
-         */
-        val connectionKey: String?,
-        /** Every address the server can be reached at, home first. [url] is the
-         *  one in use. See [SamoServerAddress]. */
+        /** What JS files this server's rows under. It travels along because it
+         *  cannot be derived from an address that changes. Null in a file
+         *  written by an older build; see [key]. */
+        val connectionKey: String? = null,
+        /** Everywhere the server can be reached, home first. See [SamoServerAddress]. */
         val addresses: List<String> = emptyList(),
         /** What the server calls itself, to recognise it by at another address. */
         val serverId: String? = null,
     ) {
-        /** The sourceId every mirror row is written under. Falls back to the
-         *  address-derived form only for a mirror that predates the field —
-         *  which is exactly what JS pins for those same connections. */
-        /** Where the server is reached now, and wherever else it can be. */
         val everyAddress: List<String> get() = addresses + url
 
-        val key: String get() = connectionKey?.takeIf { it.isNotBlank() }
-            ?: "$type:${url.trimEnd('/')}"
+        val key: String get() = connectionKey ?: "$type:${url.trimEnd('/')}"
     }
 
     /** The Samo sessions the device holds, as far as it can tell. */
@@ -76,7 +55,7 @@ internal object SamoAuthMirror {
         data class Known(val connections: List<Connection>) : Sessions
 
         /**
-         * A mirror exists but cannot be read, so the device cannot say which
+         * The file exists but cannot be read, so the device cannot say which
          * sessions it holds — the one state in which a record's own copy of
          * its credential is still worth trying.
          */
@@ -85,7 +64,7 @@ internal object SamoAuthMirror {
 
     // Read on every stream open, progress write and download attempt, from
     // the main thread as often as not, so it is served from memory. Only this
-    // process writes the file, and every write goes through [adopt].
+    // process writes the file, and every write ends in [adopt].
     @Volatile private var snapshot: Sessions? = null
     private val snapshotLock = Any()
 
@@ -100,123 +79,100 @@ internal object SamoAuthMirror {
     fun loadSamo(context: Context): List<Connection> =
         (sessions(context) as? Sessions.Known)?.connections.orEmpty()
 
-    private fun readSessions(context: Context): Sessions {
-        val file = File(context.filesDir, FILE_NAME)
-        if (!file.exists()) return Sessions.Known(emptyList())
-        val text = try {
-            file.readText()
+    private fun file(context: Context) = AtomicFile(File(context.filesDir, FILE_NAME))
+
+    private fun readSessions(context: Context): Sessions =
+        try {
+            parse(String(file(context).readFully()))
+        } catch (_: FileNotFoundException) {
+            Sessions.Known(emptyList())
         } catch (error: Exception) {
             Log.w(TAG, "auth mirror read failed", error)
-            return Sessions.Unreadable
+            Sessions.Unreadable
         }
-        return parse(text).also { parsed ->
-            if (parsed is Sessions.Unreadable) Log.w(TAG, "auth mirror is malformed")
-        }
-    }
 
-    /** The mirror file's contents as sessions. Samo rows only; a row that
-     *  cannot authenticate anything is not a session. */
+    /** The file's contents as sessions. Samo rows only; a row that cannot
+     *  authenticate anything is not a session. */
     internal fun parse(text: String): Sessions {
-        val array = try {
+        val rows = try {
             JSONArray(text)
         } catch (_: JSONException) {
             return Sessions.Unreadable
         }
-        val connections = (0 until array.length()).mapNotNull { i ->
-            val obj = array.optJSONObject(i) ?: return@mapNotNull null
-            val type = obj.optString("type").takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val url = obj.optString("url").takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val credential = obj.optString("credential").takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val nd = obj.optString("ndCredential").takeIf { it.isNotBlank() }
-            val connectionKey = obj.optString("connectionKey").takeIf { it.isNotBlank() }
-            val addresses = obj.optJSONArray("addresses")?.let { list ->
-                (0 until list.length()).map { list.optString(it) }.filter { it.isNotBlank() }
-            }.orEmpty()
-            val serverId = obj.optString("serverId").takeIf { it.isNotBlank() }
-            Connection(type, url, credential, nd, connectionKey, addresses, serverId)
-        }.filter { it.type == "samo" }
-        return Sessions.Known(connections)
+        return Sessions.Known(
+            rows.objects().mapNotNull { row ->
+                Connection(
+                    type = row.text("type")?.takeIf { it == "samo" } ?: return@mapNotNull null,
+                    url = row.text("url") ?: return@mapNotNull null,
+                    credential = row.text("credential") ?: return@mapNotNull null,
+                    connectionKey = row.text("connectionKey"),
+                    addresses = row.addresses(),
+                    serverId = row.text("serverId"),
+                )
+            },
+        )
     }
 
-    private fun saveJson(context: Context, jsonText: String) {
-        val target = File(context.filesDir, FILE_NAME)
-        val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-        tmp.writeText(jsonText)
-        if (!tmp.renameTo(target)) {
-            // renameTo can fail on some filesystems if target exists; fall
-            // back to copy + delete tmp.
-            target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-        }
-    }
+    private fun JSONArray.objects(): List<JSONObject> =
+        (0 until length()).mapNotNull { optJSONObject(it) }
 
-    internal fun saveFromReadableArray(context: Context, list: ReadableArray) {
-        val array = JSONArray()
-        for (i in 0 until list.size()) {
-            val item = list.getMap(i) ?: continue
-            val obj = JSONObject()
-            item.getString("type")?.let { obj.put("type", it) }
-            item.getString("url")?.let { obj.put("url", it) }
-            item.getString("credential")?.let { obj.put("credential", it) }
-            if (item.hasKey("ndCredential") && !item.isNull("ndCredential")) {
-                item.getString("ndCredential")?.let { obj.put("ndCredential", it) }
+    private fun JSONObject.text(name: String): String? =
+        if (isNull(name)) null else optString(name).takeIf { it.isNotBlank() }
+
+    private fun JSONObject.addresses(): List<String> =
+        optJSONArray("addresses")?.let { list ->
+            (0 until list.length()).map { list.optString(it) }.filter { it.isNotBlank() }
+        }.orEmpty()
+
+    /** [json] is the list of sessions JS holds now. */
+    internal fun save(context: Context, json: String) = synchronized(this) {
+        val rows = JSONArray(json)
+        // The address is native's to choose once it has looked for one on this
+        // network. What JS holds can be from before the phone moved.
+        if (SamoServerAddress.isCurrent) {
+            val inUse = loadSamo(context).associate { it.key to it.url }
+            rows.objects().forEach { row ->
+                inUse[row.text("connectionKey")]?.takeIf { it in row.addresses() }?.let { row.put("url", it) }
             }
-            if (item.hasKey("connectionKey") && !item.isNull("connectionKey")) {
-                item.getString("connectionKey")?.let { obj.put("connectionKey", it) }
-            }
-            item.getOptionalString("serverId")?.let { obj.put("serverId", it) }
-            item.getArray("addresses")?.let { obj.put("addresses", JSONArray(it.toArrayList())) }
-            array.put(obj)
         }
-        synchronized(this) {
-            // The address is native's to choose once it has looked for one on this
-            // network. What JS holds can be from before the phone moved.
-            if (SamoServerAddress.isCurrent) {
-                val inUse = loadSamo(context).associate { it.key to it.url }
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    val url = inUse[obj.optString("connectionKey")] ?: continue
-                    val addresses = obj.optJSONArray("addresses") ?: continue
-                    if ((0 until addresses.length()).any { addresses.optString(it) == url }) obj.put("url", url)
-                }
-            }
-            val text = array.toString()
-            saveJson(context, text)
-            adopt(context, parse(text))
-        }
+        write(context, rows)
     }
 
     /** The server behind [connection] is reached at [url] from now on. */
     internal fun moveTo(context: Context, connection: Connection, url: String) = synchronized(this) {
-        val held = loadSamo(context)
-        if (held.none { it.key == connection.key && url in it.addresses }) return@synchronized
-        val array = JSONArray()
-        for (current in held) {
-            array.put(
-                JSONObject()
-                    .put("type", current.type)
-                    .put("url", if (current.key == connection.key) url else current.url)
-                    .put("credential", current.credential)
-                    .putOpt("ndCredential", current.ndCredential)
-                    .putOpt("connectionKey", current.key)
-                    .putOpt("serverId", current.serverId)
-                    .put("addresses", JSONArray(current.addresses)),
-            )
-        }
-        val text = array.toString()
-        saveJson(context, text)
-        adopt(context, parse(text))
+        // Read again rather than remembered: the session may have been replaced,
+        // or signed out of, while its addresses were being asked.
+        val rows = runCatching { JSONArray(String(file(context).readFully())) }.getOrNull()
+            ?: return@synchronized
+        val row = rows.objects().firstOrNull {
+            it.text("credential") == connection.credential && url in it.addresses()
+        } ?: return@synchronized
+        row.put("url", url)
+        write(context, rows)
     }
 
-    internal fun clear(context: Context) {
-        File(context.filesDir, FILE_NAME).delete()
+    internal fun clear(context: Context) = synchronized(this) {
+        file(context).delete()
         adopt(context, Sessions.Known(emptyList()))
+    }
+
+    /** The session exactly as JS saved it, for when its own copy is unreadable. */
+    internal fun savedSession(context: Context): String? =
+        runCatching { JSONArray(String(file(context).readFully())) }
+            .getOrNull()?.objects()?.firstOrNull()?.text("session")
+
+    private fun write(context: Context, rows: JSONArray) {
+        val text = rows.toString()
+        val file = file(context)
+        val out = file.startWrite()
+        try {
+            out.write(text.toByteArray())
+        } catch (error: Exception) {
+            file.failWrite(out)
+            throw error
+        }
+        file.finishWrite(out)
+        adopt(context, parse(text))
     }
 
     /** Make [sessions] the answer from now on, and let everything holding a
@@ -227,32 +183,32 @@ internal object SamoAuthMirror {
     }
 }
 
-/**
- * RN bridge for the auth mirror. JS calls `save(connections)` after every
- * SecureStore write so the BG worker can keep reading without a JS context.
- */
+/** How JS hands its session over: every time it changes, and at every launch. */
 class SamoAuthMirrorModule(
     private val reactContext: ReactApplicationContext,
 ) : ReactContextBaseJavaModule(reactContext) {
     override fun getName(): String = "SamoAuthMirror"
 
     @ReactMethod
-    fun save(connections: ReadableArray, promise: Promise) {
-        try {
-            SamoAuthMirror.saveFromReadableArray(reactContext, connections)
-            promise.resolve(null)
-        } catch (error: Throwable) {
-            promise.reject("SamoAuthMirrorSaveError", error)
-        }
+    fun save(sessions: String, promise: Promise) = settle(promise) {
+        SamoAuthMirror.save(reactContext, sessions)
+        null
     }
 
     @ReactMethod
-    fun clear(promise: Promise) {
+    fun load(promise: Promise) = settle(promise) { SamoAuthMirror.savedSession(reactContext) }
+
+    @ReactMethod
+    fun clear(promise: Promise) = settle(promise) {
+        SamoAuthMirror.clear(reactContext)
+        null
+    }
+
+    private fun settle(promise: Promise, work: () -> String?) {
         try {
-            SamoAuthMirror.clear(reactContext)
-            promise.resolve(null)
-        } catch (error: Throwable) {
-            promise.reject("SamoAuthMirrorClearError", error)
+            promise.resolve(work())
+        } catch (error: Exception) {
+            promise.reject("SamoAuthMirrorError", error)
         }
     }
 }

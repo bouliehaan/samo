@@ -6,7 +6,6 @@ import {
 } from '@samo/core/mobile';
 import {
     findServerAuthenticationForSource,
-    getFetch,
     getSamoChannel,
     getSamoChannelNowPlaying,
     type ServerAuthenticationResult,
@@ -15,6 +14,7 @@ import { useEffect, useRef } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 
 import { subscribeToAndroidStreamMetadata } from '../services/audio-playback';
+import { samoFetch } from '../services/samo-fetch';
 import { getAndroidPlaybackState, setAndroidPlaybackState } from '../state/playback-store';
 
 const CHANNEL_METADATA_POLL_MS = 5000;
@@ -107,11 +107,11 @@ export function useAndroidRadioMetadataSync(
 
             try {
                 if (channelRecord?.id !== channelId) {
-                    channelRecord = await getSamoChannel(getFetch(), authentication, channelId);
+                    channelRecord = await getSamoChannel(samoFetch, authentication, channelId);
                 }
                 const channel = channelRecord;
                 const nowPlaying = await getSamoChannelNowPlaying(
-                    getFetch(),
+                    samoFetch,
                     authentication,
                     channelId,
                 );

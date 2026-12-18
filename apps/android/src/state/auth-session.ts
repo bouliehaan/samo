@@ -144,7 +144,7 @@ const dispatchAuthSession = (action: AuthSessionAction): void => {
     authSessionListeners.forEach((listener) => listener());
 };
 
-const subscribeAuthSession = (listener: () => void): (() => void) => {
+export const subscribeAuthSession = (listener: () => void): (() => void) => {
     authSessionListeners.add(listener);
     return () => {
         authSessionListeners.delete(listener);

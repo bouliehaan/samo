@@ -1,16 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
 
-import { type ServerAuthenticationResult } from '@samo/core/server';
+import { getServerConnectionKey, type ServerAuthenticationResult } from '@samo/core/server';
 
 import { CheckGlyph, RadioWaveGlyph } from '../components/Glyphs';
-import {
-    readServerEndpointSettings,
-    refreshActiveEndpoint,
-    saveServerEndpointSettings,
-} from '../services/endpoint-selection';
-import { canReadWifiName, requestWifiNameAccess } from '../services/network-status';
-import { type ServerEndpointProfile } from '../services/server-endpoints';
+import { findServer, saveServerAddresses } from '../services/server-address';
+import { getEndpointProfile, type ServerEndpointProfile } from '../services/server-endpoints';
 import {
     nextOfflinePreference,
     setOfflinePreference,
@@ -39,13 +34,9 @@ const OFFLINE_PREFERENCE_DETAIL: Record<OfflinePreference, string> = {
  * Two addresses, because one is never enough for a server that lives at home:
  * the LAN address is fast and free but only exists on your own network, and the
  * public one works everywhere but goes out over the internet even when the
- * server is in the next room. The app picks between them by probing both at
- * once and taking the preferred one that answers, so this screen never has to
- * be edited when you leave the house.
- *
- * The Wi-Fi name is optional and only makes that choice instant instead of
- * fast. It is the only thing here that costs a permission, which is why it
- * asks for one at the moment it is used and works fine without.
+ * server is in the next room. The app picks between them by asking both at once
+ * and taking the preferred one that answers, so this screen never has to be
+ * edited when you leave the house.
  */
 export const NetworkSettingsScreen = ({
     onBack,
@@ -58,22 +49,26 @@ export const NetworkSettingsScreen = ({
     const offlinePreference = useNetworkSelector((state) => state.offlinePreference);
     const activeEndpointOrigin = useNetworkSelector((state) => state.activeEndpointOrigin);
     const isDeviceOnline = useNetworkSelector((state) => state.isDeviceOnline);
-    const transport = useNetworkSelector((state) => state.transport);
-    const currentSsid = useNetworkSelector((state) => state.ssid);
 
     const [profile, setProfile] = useState<ServerEndpointProfile | null>(null);
     const [localDraft, setLocalDraft] = useState('');
     const [remoteDraft, setRemoteDraft] = useState('');
     const [isChecking, setIsChecking] = useState(false);
-    const [pinError, setPinError] = useState<null | string>(null);
 
+    // Loaded once per server, not per session object: saving an address moves
+    // the session to it, and reloading then wiped whatever was being typed
+    // into the other field.
+    const connectionRef = useRef(serverConnection);
+    connectionRef.current = serverConnection;
+    const connectionKey = serverConnection ? getServerConnectionKey(serverConnection) : null;
     useEffect(() => {
         let active = true;
-        if (!serverConnection) {
+        const connection = connectionRef.current;
+        if (!connectionKey || !connection) {
             setProfile({});
             return;
         }
-        void readServerEndpointSettings(serverConnection).then((loaded) => {
+        void getEndpointProfile(connection).then((loaded) => {
             if (!active) {
                 return;
             }
@@ -84,7 +79,7 @@ export const NetworkSettingsScreen = ({
         return () => {
             active = false;
         };
-    }, [serverConnection]);
+    }, [connectionKey]);
 
     const commit = useCallback(
         async (patch: Partial<ServerEndpointProfile>) => {
@@ -93,7 +88,7 @@ export const NetworkSettingsScreen = ({
             }
             setIsChecking(true);
             try {
-                setProfile(await saveServerEndpointSettings(serverConnection, patch));
+                setProfile(await saveServerAddresses(patch));
             } finally {
                 setIsChecking(false);
             }
@@ -118,30 +113,6 @@ export const NetworkSettingsScreen = ({
         void commit({ [field]: normalized });
     };
 
-    const handlePinWifi = async () => {
-        if (!serverConnection) {
-            return;
-        }
-        if (profile?.homeSsid) {
-            setPinError(null);
-            void commit({ homeSsid: '' });
-            return;
-        }
-        const ssid = await requestWifiNameAccess();
-        if (ssid) {
-            setPinError(null);
-            void commit({ homeSsid: ssid });
-            return;
-        }
-        // A tap that quietly does nothing is the worst outcome here: the user
-        // cannot tell a declined permission from a broken button. Say which.
-        setPinError(
-            (await canReadWifiName())
-                ? 'Android didn’t share this network’s name. Both addresses will be checked instead.'
-                : 'Location access is off, so the Wi-Fi name can’t be read.',
-        );
-    };
-
     const statusLabel = (() => {
         if (!isDeviceOnline) {
             return 'No network';
@@ -155,21 +126,6 @@ export const NetworkSettingsScreen = ({
         return activeEndpointOrigin === 'remote'
             ? 'Connected on the public address'
             : 'Connected on the local address';
-    })();
-
-    const wifiLabel = (() => {
-        if (profile?.homeSsid) {
-            return `Home Wi-Fi: ${profile.homeSsid} · tap to clear`;
-        }
-        if (pinError) {
-            return pinError;
-        }
-        if (transport !== 'wifi') {
-            return 'Join your home Wi-Fi, then tap to pin it';
-        }
-        return currentSsid
-            ? `Tap to pin “${currentSsid}” as home`
-            : 'Tap to pin this Wi-Fi as home';
     })();
 
     return (
@@ -206,9 +162,7 @@ export const NetworkSettingsScreen = ({
                     disabled={isChecking}
                     onPress={() => {
                         setIsChecking(true);
-                        void refreshActiveEndpoint({ force: true }).finally(() =>
-                            setIsChecking(false),
-                        );
+                        void findServer().finally(() => setIsChecking(false));
                     }}
                 >
                     <RadioWaveGlyph color={colors.text} />
@@ -250,28 +204,6 @@ export const NetworkSettingsScreen = ({
                 Both are tried at once and the first that answers wins, so the local
                 address is used at home and the public one everywhere else. One is
                 enough — leave the other blank if you don’t have it.
-            </Text>
-
-            <Pressable
-                accessibilityRole="button"
-                disabled={!serverConnection}
-                onPress={() => void handlePinWifi()}
-                style={styles.settingsRow}
-            >
-                <CheckGlyph
-                    color={profile?.homeSsid ? colors.accent : colors.text}
-                    size={16}
-                />
-                <View style={styles.settingsRowText}>
-                    <Text style={styles.settingsRowTitle}>Home Wi-Fi</Text>
-                    <Text style={styles.settingsRowSubtitle}>{wifiLabel}</Text>
-                </View>
-            </Pressable>
-            <Text style={styles.settingsHelpText}>
-                Optional. Pinning your home network skips the check entirely and goes
-                straight to the local address. Android only reveals Wi-Fi names to apps
-                with location access, so this asks for it — decline and everything still
-                works, just a moment slower off your home network.
             </Text>
 
             <Text style={styles.settingsSectionLabel}>Offline mode</Text>

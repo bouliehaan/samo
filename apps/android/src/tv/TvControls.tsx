@@ -8,9 +8,9 @@ import {
     useMemo,
     useRef,
     useState,
+    type ComponentProps,
     type ComponentRef,
     type ReactNode,
-    type Ref,
 } from 'react';
 import {
     Pressable,
@@ -651,7 +651,9 @@ export function TvFocusGuide({
     focusable: boolean;
     onBlur: () => void;
     onFocus: () => void;
-    ref?: Ref<View>;
+    // The control's own ref type: react-native may resolve another copy of the
+    // React types than this package does, and the two do not mix.
+    ref?: ComponentProps<typeof Pressable>['ref'];
     style: StyleProp<ViewStyle>;
 }) {
     return (

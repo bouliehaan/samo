@@ -113,12 +113,6 @@ export interface MobileSearchSectionError {
 
 const DEFAULT_SEARCH_LIMIT = 8;
 
-const getErrorMessage = (error: unknown) => {
-    return error instanceof Error ? error.message : 'Search failed';
-};
-
-export const getMobileSearchErrorMessage = getErrorMessage;
-
 const hasItems = (section: MobileSearchSection) => section.items.length > 0;
 
 // Match-quality tiers, descending. Used to bubble obvious matches (a query that
@@ -484,22 +478,31 @@ const loadSamoSearch = async (
         searchSamoPodcasts(fetcher, authentication, query, { limit }),
     ]);
 
+    // All three failing is one failure, the server's, and the caller's to report.
+    if (
+        musicResult.status === 'rejected' &&
+        audiobookResult.status === 'rejected' &&
+        podcastResult.status === 'rejected'
+    ) {
+        throw musicResult.reason;
+    }
+
     const errors: MobileSearchSectionError[] = [];
     if (musicResult.status === 'rejected') {
         errors.push({
-            message: getErrorMessage(musicResult.reason),
+            message: 'Music on the server could not be searched.',
             sectionId: MobileSearchSectionId.SONGS,
         });
     }
     if (audiobookResult.status === 'rejected') {
         errors.push({
-            message: getErrorMessage(audiobookResult.reason),
+            message: 'Audiobooks on the server could not be searched.',
             sectionId: MobileSearchSectionId.AUDIOBOOKS,
         });
     }
     if (podcastResult.status === 'rejected') {
         errors.push({
-            message: getErrorMessage(podcastResult.reason),
+            message: 'Podcasts on the server could not be searched.',
             sectionId: MobileSearchSectionId.PODCASTS,
         });
     }
@@ -596,22 +599,14 @@ export const searchMobileContentAcrossServers = async ({
         return toSearchResults(trimmedQuery, []);
     }
 
-    const request = getFetch(fetcher);
-    try {
-        const searchResult = await searchMobileContent({
-            authentication,
-            fetch: request,
-            limit,
-            query: trimmedQuery,
-        });
+    const searchResult = await searchMobileContent({
+        authentication,
+        fetch: fetcher,
+        limit,
+        query: trimmedQuery,
+    });
 
-        return toSearchResults(
-            trimmedQuery,
-            searchResult.sections,
-            searchResult.errors,
-            { userRecents },
-        );
-    } catch (error) {
-        throw new Error(`${authentication.title}: ${getErrorMessage(error)}`);
-    }
+    return toSearchResults(trimmedQuery, searchResult.sections, searchResult.errors, {
+        userRecents,
+    });
 };

@@ -6,13 +6,20 @@ import type { AndroidPlaybackState } from '../types/playback';
 import {
     getResumePositionSeconds,
     mergePreparedQueueItem,
+    rebaseAudiobookItemToFile,
     refreshPlayableResumeFromServer,
 } from './playback-resume';
 
 // vitest hoists vi.hoisted + vi.mock above the imports above, so these apply.
-const { getNativeResumeProgressMock, loadCurrentPlaybackProgressMock } = vi.hoisted(() => ({
-    getNativeResumeProgressMock: vi.fn(),
-    loadCurrentPlaybackProgressMock: vi.fn(),
+const { getNativeResumeProgressMock, isOfflineNowMock, loadCurrentPlaybackProgressMock } =
+    vi.hoisted(() => ({
+        getNativeResumeProgressMock: vi.fn(),
+        isOfflineNowMock: vi.fn(() => false),
+        loadCurrentPlaybackProgressMock: vi.fn(),
+    }));
+
+vi.mock('../state/network-state', () => ({
+    isOfflineNow: isOfflineNowMock,
 }));
 
 vi.mock('../services/playback-progress', () => ({
@@ -374,7 +381,9 @@ describe('replaying a finished audiobook', () => {
             timelineDurationSeconds: 40 * 3600,
         });
 
-    it('resumes a book-global position that overruns the current file length', async () => {
+    // The saved spot is a second of the BOOK; the item's start counts from
+    // the start of its own file (3600 s into the book here).
+    it('resumes a book-global position counted from the start of the file', async () => {
         loadCurrentPlaybackProgressMock.mockResolvedValue({
             currentTimeSeconds: 4200,
             isFinished: false,
@@ -382,7 +391,21 @@ describe('replaying a finished audiobook', () => {
 
         const result = await refreshPlayableResumeFromServer(midBookFile(), null);
 
-        expect(result.initialPositionSeconds).toBe(4200);
+        expect(result.initialPositionSeconds).toBe(600);
+    });
+
+    it('leaves the item alone when the saved spot is in another file', async () => {
+        for (const currentTimeSeconds of [1000, 6000]) {
+            loadCurrentPlaybackProgressMock.mockResolvedValue({
+                currentTimeSeconds,
+                isFinished: false,
+            });
+            const item = { ...midBookFile(), initialPositionSeconds: 30 };
+
+            const result = await refreshPlayableResumeFromServer(item, null);
+
+            expect(result).toBe(item);
+        }
     });
 
     it('clears a stale resume when the server says the book is finished', async () => {
@@ -414,9 +437,100 @@ describe('replaying a finished audiobook', () => {
             currentTimeSeconds: 40 * 3600 - 200,
             isFinished: false,
         });
+        const lastFile = { ...midBookFile(), progressOffsetSeconds: 40 * 3600 - 1800 };
 
-        const result = await refreshPlayableResumeFromServer(midBookFile(), null);
+        const result = await refreshPlayableResumeFromServer(lastFile, null);
 
-        expect(result.initialPositionSeconds).toBe(40 * 3600 - 200);
+        expect(result.initialPositionSeconds).toBe(1600);
+    });
+});
+
+describe('a server that is slow or out of reach', () => {
+    beforeEach(() => {
+        loadCurrentPlaybackProgressMock.mockReset();
+        getNativeResumeProgressMock.mockReset();
+        isOfflineNowMock.mockReturnValue(false);
+    });
+
+    const book = () =>
+        baseItem({
+            contentSourceId: 'samo:https://samo',
+            id: 'samo:https://samo:audiobook:book-7:file:mf-3',
+            source: 'audiobook',
+        });
+
+    // Running out of time used to drop the phone's own answer with the
+    // server's: the book started from whatever the item was built with.
+    it("starts from the phone's own record when the server does not answer in time", async () => {
+        loadCurrentPlaybackProgressMock.mockReturnValue(new Promise(() => {}));
+        getNativeResumeProgressMock.mockResolvedValue({ completed: false, progressSeconds: 2526 });
+
+        const result = await refreshPlayableResumeFromServer(book(), null, 20);
+
+        expect(result.initialPositionSeconds).toBe(2526);
+    });
+
+    it('does not ask the server while offline', async () => {
+        isOfflineNowMock.mockReturnValue(true);
+        getNativeResumeProgressMock.mockResolvedValue({ completed: false, progressSeconds: 75 });
+
+        const result = await refreshPlayableResumeFromServer(book(), null);
+
+        expect(loadCurrentPlaybackProgressMock).not.toHaveBeenCalled();
+        expect(result.initialPositionSeconds).toBe(75);
+    });
+});
+
+describe('book items counted from their file', () => {
+    const slot = baseItem({
+        id: 'samo:https://samo:audiobook:book-7:file:mf-3',
+        progressOffsetSeconds: 1000,
+        source: 'audiobook',
+        url: 'https://samo/api/v1/audiobooks/book-7/stream?mediaFileId=mf-3',
+    });
+    // The same file as an MP3 the server opened 300 s in.
+    const prePositioned = {
+        ...slot,
+        progressOffsetSeconds: 1300,
+        url: 'https://samo/api/v1/audiobooks/book-7/stream?mediaFileId=mf-3&offsetSeconds=1300',
+    };
+
+    it('rebases a pre-positioned item onto the start of its file', () => {
+        expect(rebaseAudiobookItemToFile(prePositioned, slot)).toMatchObject({
+            initialPositionSeconds: 300,
+            progressOffsetSeconds: 1000,
+        });
+        expect(
+            rebaseAudiobookItemToFile({ ...prePositioned, initialPositionSeconds: 20 }, slot),
+        ).toMatchObject({ initialPositionSeconds: 320, progressOffsetSeconds: 1000 });
+    });
+
+    it('leaves an item that already counts from its file alone', () => {
+        const item = { ...slot, initialPositionSeconds: 12 };
+        expect(rebaseAudiobookItemToFile(item, slot)).toBe(item);
+        expect(rebaseAudiobookItemToFile(prePositioned, { ...slot, id: 'other' })).toBe(
+            prePositioned,
+        );
+    });
+
+    // The session's stream start must not move the file's start in the queue:
+    // every seek and file step of the book is measured from it.
+    it('keeps the slot start and address when merging a pre-positioned session item', () => {
+        const merged = mergePreparedQueueItem(slot, prePositioned);
+
+        expect(merged.progressOffsetSeconds).toBe(1000);
+        expect(merged.url).toBe(slot.url);
+        expect(merged.initialPositionSeconds).toBeUndefined();
+    });
+
+    it('converts the live playhead of a pre-positioned stream through book time', () => {
+        const playing = {
+            item: prePositioned,
+            positionMs: 60_000,
+            status: 'paused',
+        } as unknown as AndroidPlaybackState;
+
+        // 1300 + 60 s into the book is 360 s into the file.
+        expect(getResumePositionSeconds(slot, playing)).toBe(360);
     });
 });

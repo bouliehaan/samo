@@ -46,10 +46,11 @@ internal class SamoServiceBinder(
       service.castNotificationBridge = callbacks.getCastNotificationBridge()
       service.preferredOutputDevice = callbacks.getPreferredOutputDevice()
       service.getCurrentPlayer()?.setPreferredAudioDevice(service.preferredOutputDevice)
+      // The engine hears about the service before any queued command runs on it.
+      callbacks.onServiceConnected(service)
       val pending = pendingServiceActions.toList()
       pendingServiceActions.clear()
       pending.forEach { it(service) }
-      callbacks.onServiceConnected(service)
     }
 
     override fun onServiceDisconnected(name: ComponentName?) {
@@ -68,10 +69,15 @@ internal class SamoServiceBinder(
     ensureServiceBound(onReady, onError, startService)
   }
 
-  fun withService(promise: Promise, block: (SamoPlaybackService) -> Unit) {
+  fun withService(
+    promise: Promise,
+    startService: Boolean = true,
+    block: (SamoPlaybackService) -> Unit,
+  ) {
     withService(
       onReady = block,
       onError = { error -> promise.reject("SAMO_AUDIO_ERROR", error.message, error) },
+      startService = startService,
     )
   }
 

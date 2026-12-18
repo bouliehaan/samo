@@ -80,34 +80,89 @@ export const adaptNativeFetch = (
     };
 };
 
+/**
+ * The least a body gets to arrive in, once the headers have. The server has
+ * answered by then, and a long list over a slow link can take longer than the
+ * answer did. What this catches is a connection that died halfway: without it
+ * the read never ended, and nothing waiting on it ever did either.
+ */
+const MIN_BODY_DEADLINE_MS = 60_000;
+
+const withinDeadline = <T>(
+    run: () => Promise<T>,
+    deadlineMs: number,
+    onExpired: () => void,
+): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+            // Said here rather than left to the fetch to report. Each words an
+            // abort its own way (browsers throw an AbortError, expo/fetch a
+            // plain Error), and expo/fetch can answer an aborted read with
+            // whatever half of the body it had.
+            reject(new Error(`Request timed out after ${deadlineMs}ms`));
+            onExpired();
+        }, deadlineMs);
+        run()
+            .then(resolve, reject)
+            .finally(() => clearTimeout(timeoutId));
+    });
+
+/**
+ * Give every request an end: a deadline for the answer, and one for the body
+ * that follows it. A caller's own AbortSignal still aborts the request; it does
+ * not replace the deadlines, because a screen that can cancel its load still
+ * needs the load to end when nobody does.
+ */
 export const withRequestTimeout = (
     fetcher: SamoFetch,
     timeoutMs = DEFAULT_SAMO_REQUEST_TIMEOUT_MS,
 ): SamoFetch => {
     return async (url, init) => {
-        if (init?.signal) {
-            return fetcher(url, init);
-        }
-
         const deadlineMs = init?.timeoutMs ?? timeoutMs;
+        const bodyDeadlineMs = Math.max(deadlineMs, MIN_BODY_DEADLINE_MS);
+        const callerSignal = init?.signal;
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), deadlineMs);
-
-        try {
-            return await fetcher(url, { ...init, signal: controller.signal });
-        } catch (error) {
-            // Ask the signal, not the error. Each fetch words an abort its own
-            // way: browsers throw an AbortError, but expo/fetch (Android's
-            // global fetch since Expo SDK 57) throws a plain Error, and
-            // checking the name turned every Android timeout into an opaque
-            // "fetch failed: Fetch request has been canceled".
-            if (controller.signal.aborted) {
-                throw new Error(`Request timed out after ${deadlineMs}ms`);
-            }
-            throw error;
-        } finally {
-            clearTimeout(timeoutId);
+        const abort = () => controller.abort();
+        const unlink = () => callerSignal?.removeEventListener('abort', abort);
+        if (callerSignal?.aborted) {
+            abort();
+        } else {
+            callerSignal?.addEventListener('abort', abort);
         }
+
+        const response = await withinDeadline(
+            () => fetcher(url, { ...init, signal: controller.signal }),
+            deadlineMs,
+            abort,
+        ).catch((error: unknown) => {
+            unlink();
+            throw error;
+        });
+
+        const reading =
+            <T>(read: () => Promise<T>) =>
+            async (): Promise<T> => {
+                try {
+                    const body = await withinDeadline(read, bodyDeadlineMs, abort);
+                    if (controller.signal.aborted) {
+                        throw new Error('Request aborted');
+                    }
+                    return body;
+                } finally {
+                    unlink();
+                }
+            };
+
+        return {
+            ...(response.arrayBuffer
+                ? { arrayBuffer: reading(() => response.arrayBuffer!()) }
+                : {}),
+            ...(response.text ? { text: reading(() => response.text!()) } : {}),
+            headers: response.headers,
+            json: reading(() => response.json()),
+            ok: response.ok,
+            status: response.status,
+        };
     };
 };
 
@@ -138,6 +193,17 @@ export const isRetryableTransportError = (error: unknown): boolean => {
         error.message.startsWith('Request timed out')
     );
 };
+
+/**
+ * True when the server itself never answered: nothing did, or what did was a
+ * proxy or tunnel with no server behind it (502 to 504 from any of them, 520 to
+ * 530 from Cloudflare).
+ */
+export const isServerUnreachableError = (error: unknown): boolean =>
+    isRetryableTransportError(error) ||
+    (error instanceof SamoHttpError &&
+        ((error.status >= 502 && error.status <= 504) ||
+            (error.status >= 520 && error.status <= 530)));
 
 /**
  * Retry a single idempotent GET once, with a short backoff, on a transient
@@ -194,24 +260,62 @@ const withClientId = (fetcher: SamoFetch): SamoFetch => {
     };
 };
 
-export const getFetch = (
-    fetcher?: SamoFetch,
-    timeoutMs = DEFAULT_SAMO_REQUEST_TIMEOUT_MS,
-): SamoFetch => {
+/** What each `getFetch` result was made from, so it is never wrapped twice. */
+const rawFetchers = new WeakMap<SamoFetch, SamoFetch>();
+
+/**
+ * The fetch every samo request goes through: this client's id, one retry for a
+ * read that got no answer, and a deadline.
+ *
+ * Wrapping what this returned gives it back unchanged (or, with a `timeoutMs`
+ * of its own, the same fetch with that deadline instead), so a helper can ask
+ * for it without knowing whether its caller already did.
+ */
+export const getFetch = (fetcher?: SamoFetch, timeoutMs?: number): SamoFetch => {
+    const raw = fetcher && rawFetchers.get(fetcher);
+    if (fetcher && raw && timeoutMs === undefined) {
+        return fetcher;
+    }
+
     const globalFetch = (globalThis as { fetch?: SamoFetch }).fetch;
-    const resolvedFetch = fetcher ?? globalFetch?.bind(globalThis);
+    const resolvedFetch = raw ?? fetcher ?? globalFetch?.bind(globalThis);
 
     if (!resolvedFetch) {
         throw new Error('Fetch is not available');
     }
 
-    return withClientId(withIdempotentRetry(withRequestTimeout(resolvedFetch, timeoutMs)));
+    const wrapped = withClientId(withIdempotentRetry(withRequestTimeout(resolvedFetch, timeoutMs)));
+    rawFetchers.set(wrapped, resolvedFetch);
+    return wrapped;
 };
 
 export const normalizeBaseUrl = (url: string | null | undefined) =>
     (typeof url === 'string' ? url : '').trim().replace(/\/+$/, '');
 
-export const requestJson = async <T>(
+/** An answer that said it succeeded and then was not the JSON it promised. */
+class UnreadableBodyError extends Error {}
+
+const readJson = async <T>(response: SamoFetchResponse, url: string): Promise<T> => {
+    if (!response.text) {
+        try {
+            return (await response.json()) as T;
+        } catch {
+            throw new UnreadableBodyError(`Invalid JSON response from ${url}`);
+        }
+    }
+
+    const text = await response.text();
+    if (!text.trim()) {
+        return undefined as T;
+    }
+    try {
+        return JSON.parse(text) as T;
+    } catch {
+        throw new UnreadableBodyError(`Invalid JSON response from ${url}`);
+    }
+};
+
+const requestJsonOnce = async <T>(
     fetcher: SamoFetch,
     url: string,
     init?: SamoFetchInit,
@@ -236,20 +340,29 @@ export const requestJson = async <T>(
     if (response.status === 204) {
         return undefined as T;
     }
-    if (response.text) {
-        const text = await response.text();
-        if (!text.trim()) {
-            return undefined as T;
-        }
-        try {
-            return JSON.parse(text) as T;
-        } catch {
-            throw new Error(`Invalid JSON response from ${url}`);
-        }
-    }
+    return readJson<T>(response, url);
+};
+
+/**
+ * One samo request, answered with its JSON.
+ *
+ * A read whose body does not parse is asked for once more: expo/fetch hands
+ * over a body cut short by a dropped connection as if it were whole, so that is
+ * what a connection lost halfway through an answer looks like from here.
+ */
+export const requestJson = async <T>(
+    fetcher: SamoFetch,
+    url: string,
+    init?: SamoFetchInit,
+): Promise<T> => {
+    const request = getFetch(fetcher);
     try {
-        return (await response.json()) as T;
-    } catch {
-        throw new Error(`Invalid JSON response from ${url}`);
+        return await requestJsonOnce<T>(request, url, init);
+    } catch (error) {
+        const isRead = (init?.method ?? 'GET').toUpperCase() === 'GET';
+        if (!(error instanceof UnreadableBodyError) || !isRead || init?.signal?.aborted) {
+            throw error;
+        }
+        return requestJsonOnce<T>(request, url, init);
     }
 };

@@ -35,6 +35,7 @@ import { useSamoRadioSelector } from '../state/samo-radio';
 import { QUEUE_CLOSE_DISTANCE } from '../theme/layout';
 import { styles } from '../theme/styles';
 import { colors } from '../theme/tokens';
+import { describeError } from '../utils/error-message';
 
 const EMPTY_OUTPUT_ROUTES: AndroidMediaOutputRoute[] = [];
 
@@ -121,9 +122,7 @@ export const OutputPickerModal = memo(({
             } catch (routeError) {
                 if (!cancelled) {
                     setError(
-                        routeError instanceof Error
-                            ? routeError.message
-                            : 'Could not load audio outputs.',
+                        describeError(routeError, 'Could not load audio outputs.'),
                     );
                 }
             } finally {
@@ -207,9 +206,7 @@ export const OutputPickerModal = memo(({
                 onClose();
             } catch (selectError) {
                 setError(
-                    selectError instanceof Error
-                        ? selectError.message
-                        : 'Could not switch audio output.',
+                    describeError(selectError, 'Could not switch audio output.'),
                 );
             } finally {
                 setSelectingRouteId(null);
@@ -255,9 +252,7 @@ export const OutputPickerModal = memo(({
                 onClose();
             } catch (sendError) {
                 setError(
-                    sendError instanceof Error
-                        ? sendError.message
-                        : `Could not send to ${device.name}.`,
+                    describeError(sendError, `Could not send to ${device.name}.`),
                 );
             } finally {
                 setSendingDeviceId(null);

@@ -436,8 +436,8 @@ const enqueueAudiobookDownload = async (
     // samo audiobooks download per media file straight off the whole-file
     // stream route — the same per-file manifest playback uses, so offline
     // queue building (getOfflineAudiobookFiles → buildOfflineAudiobookPlayable)
-    // and resolveLocalPlayback agree on identity by construction. trackId is
-    // `<bookId>:file:<mediaFileId>`: resolveLocalPlayback looks an online
+    // and findLocalPlaybackUri agree on identity by construction. trackId is
+    // `<bookId>:file:<mediaFileId>`: findLocalPlaybackUri looks an online
     // playable up by exactly that inner id, and getOfflineAudiobookFiles
     // recovers the mediaFileId via its split-pop.
     const auth = findSamoAuth(authentication, detail.source.id);
@@ -659,17 +659,6 @@ export const retryDownload = async (
     await assertNative().retry(id);
 };
 
-export const resumeDownloadsOnForeground = async (
-    _authentication: ServerAuthenticationResult | null,
-): Promise<void> => {
-    // Native + WorkManager keep the queue moving without JS involvement, so
-    // foregrounding is now a no-op for the queue. Kept as an exported symbol
-    // because the playback hook still calls it on AppState 'active'; making
-    // it a no-op rather than removing the call site avoids churn in a hook
-    // we'd rather leave alone right now.
-    readRegistryAndNotify();
-};
-
 // ---------- Lookups (synchronous-on-cache, async refresh) ----------
 
 export const getLocalUriForTrack = async (
@@ -680,19 +669,38 @@ export const getLocalUriForTrack = async (
     return native.localUriForTrack(trackId, sourceId);
 };
 
+// Finished downloads by server and track, for the lookups the play path makes
+// once per queue item: scanning the whole registry for each of a few thousand
+// items was millions of comparisons on every play. Rebuilt when the registry
+// copy changes.
+let finishedIndex: { byTrack: Map<string, DownloadEntry>; entries: DownloadEntry[] } | null =
+    null;
+
+const findFinishedDownload = (
+    entries: DownloadEntry[],
+    trackId: string,
+    sourceId: string,
+): DownloadEntry | undefined => {
+    if (finishedIndex?.entries !== entries) {
+        const byTrack = new Map<string, DownloadEntry>();
+        for (const entry of entries) {
+            const key = `${entry.collection.sourceId}\n${entry.trackId}`;
+            if (entry.status === 'completed' && entry.localUri && !byTrack.has(key)) {
+                byTrack.set(key, entry);
+            }
+        }
+        finishedIndex = { byTrack, entries };
+    }
+    return finishedIndex.byTrack.get(`${sourceId}\n${trackId}`);
+};
+
 export const getLocalDownloadForTrack = async (
     trackId: string,
     sourceId: string,
 ): Promise<{ localUri: string; sourceUrl: string } | null> => {
     if (!native) return null;
     const entries = cachedRegistry ?? (await readRegistry());
-    const match = entries.find(
-        (entry) =>
-            entry.trackId === trackId &&
-            entry.collection.sourceId === sourceId &&
-            entry.status === 'completed' &&
-            entry.localUri,
-    );
+    const match = findFinishedDownload(entries, trackId, sourceId);
     if (!match?.localUri) return null;
     return { localUri: match.localUri, sourceUrl: match.sourceUrl };
 };
@@ -709,14 +717,7 @@ export const peekLocalDownloadForTrack = (
     sourceId: string,
 ): string | null => {
     if (!cachedRegistry) return null;
-    const match = cachedRegistry.find(
-        (entry) =>
-            entry.trackId === trackId &&
-            entry.collection.sourceId === sourceId &&
-            entry.status === 'completed' &&
-            entry.localUri,
-    );
-    return match?.localUri ?? null;
+    return findFinishedDownload(cachedRegistry, trackId, sourceId)?.localUri ?? null;
 };
 
 export interface OfflineAudiobookFile {
@@ -918,7 +919,10 @@ let safCopyDriverInstalled = false;
  *  it, and everything else that reads from it, no room to breathe. */
 let cardWork: Promise<void> = Promise.resolve();
 
-const queueMovesToCard = (entries: DownloadEntry[]) => {
+const queueMovesToCard = (entries: DownloadEntry[], change?: { progressOnly: boolean }) => {
+    // Byte counts moving finish nothing; scanning thousands of rows for each
+    // of them did nothing but use the phone.
+    if (change?.progressOnly) return;
     for (const entry of entries) {
         if (
             entry.status === 'completed' &&

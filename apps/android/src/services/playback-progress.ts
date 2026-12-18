@@ -4,6 +4,8 @@ import {
     type ServerAuthenticationResult,
 } from '@samo/core/server';
 
+import { samoFetch } from './samo-fetch';
+
 export interface PlaybackProgressContext {
     authentication: ServerAuthenticationResult;
     durationSeconds: number;
@@ -18,8 +20,6 @@ export interface LoadedPlaybackProgress {
     /** The server's lastPositionAt (epoch ms), when it has one. */
     updatedAtMs?: number;
 }
-
-const samoFetch: typeof fetch = (url, init) => fetch(url, init);
 
 const samoTargetForContext = (
     ctx: Pick<PlaybackProgressContext, 'episodeId' | 'itemId'>,
@@ -71,7 +71,7 @@ export const loadCurrentPlaybackProgress = async (
  * Bounded variant for tap-to-play paths: a user is waiting, so a sick server
  * gets [timeoutMs] to answer and then playback proceeds without the overlay
  * (same fallback the unbounded read already used on error). Mirrors the
- * budget `refreshPlayableResumeFromServerBounded` gives the same read inside
+ * budget `refreshPlayableResumeFromServer` gives the same read inside
  * playQueuedItem (`RESUME_REFRESH_TIMEOUT_MS`) — kept in sync with it.
  */
 export const loadCurrentPlaybackProgressBounded = (

@@ -47,6 +47,8 @@ import {
     getPlaybackDisplayMetadata,
     getPlaybackDurationMs,
     getDisplayPositionMs,
+    getRestingDurationMs,
+    getRestingPositionMs,
     isLivePlayback,
 } from '../utils/playback-time';
 import { triggerImpact } from '../services/haptics';
@@ -253,6 +255,7 @@ const PlayerProgressBlock = memo(({
     isLive,
     isPlaying,
     onSeek,
+    restingPositionMs,
     segments,
     sessionKey,
 }: {
@@ -263,6 +266,8 @@ const PlayerProgressBlock = memo(({
     isLive: boolean;
     isPlaying: boolean;
     onSeek: (positionMs: number) => void;
+    /** Where the item will start, when nothing is loaded. */
+    restingPositionMs?: number;
     segments?: ComponentProps<typeof SegmentedSeekBar>['segments'];
     sessionKey?: string;
 }) => {
@@ -271,7 +276,7 @@ const PlayerProgressBlock = memo(({
     // markers are all book-absolute. Same fold the parent used to do.
     const positionMs = activeItem
         ? getDisplayPositionMs(activeItem, filePositionMs)
-        : filePositionMs;
+        : (restingPositionMs ?? filePositionMs);
 
     return (
         <View style={styles.fullPlayerProgress}>
@@ -540,7 +545,7 @@ export const FullScreenPlayer = memo(({
 
     const durationMs = activeItem
         ? getPlaybackDurationMs(playbackState)
-        : (displayItem.durationSeconds ?? 0) * 1000;
+        : getRestingDurationMs(displayItem);
     const isLive = activeItem ? isLivePlayback(playbackState) : Boolean(displayItem.isLive);
     const display = activeItem
         ? getPlaybackDisplayMetadata(playbackState)
@@ -650,7 +655,7 @@ export const FullScreenPlayer = memo(({
         playbackState.status !== 'idle' ? (playbackState.positionMs ?? 0) : 0;
     const positionMs = activeItem
         ? getDisplayPositionMs(activeItem, filePositionMs)
-        : filePositionMs;
+        : getRestingPositionMs(displayItem);
     const handleTimelineSeek = (timelinePositionMs: number) => {
         if (!activeItem) {
             onSeek(timelinePositionMs);
@@ -852,6 +857,7 @@ export const FullScreenPlayer = memo(({
                     isLive={isLive}
                     isPlaying={playbackState.status === 'playing'}
                     onSeek={handleTimelineSeek}
+                    restingPositionMs={activeItem ? undefined : positionMs}
                     segments={timelineSegments}
                     sessionKey={
                         activeItem && playbackState.status !== 'idle'

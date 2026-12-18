@@ -175,13 +175,15 @@ export const mimeFromCastUri = (localUri: string | undefined): string | undefine
     return mimeFromAudioFileExt(match?.[1]) ?? undefined;
 };
 
-export const resolveLocalPlayback = async (
-    item: MobilePlayableAudio,
-): Promise<MobilePlayableAudio> => {
+/** The phone's own copy of what `item` plays, when there is one. */
+export const findLocalPlaybackUri = async (item: MobilePlayableAudio): Promise<string | null> => {
+    if (/^(file|content):/i.test(item.url)) {
+        return item.url;
+    }
     const sourceId = item.contentSourceId ?? item.id.match(/^([^:]+:[^:]+):/)?.[1];
     const innerIdMatch = item.id.match(/:(music|audiobook|podcast(?:-episode)?|radio):(.+)$/);
     if (!sourceId || !innerIdMatch) {
-        return item;
+        return null;
     }
     const [, sourceKind, innerId] = innerIdMatch;
     const lookupTrackId =
@@ -189,12 +191,8 @@ export const resolveLocalPlayback = async (
             ? (parsePodcastPlaybackEpisodeId(item.id) ?? innerId.split(':').pop() ?? innerId)
             : innerId;
     try {
-        const localUri = await getLocalUriForTrack(lookupTrackId, sourceId);
-        if (!localUri) {
-            return item;
-        }
-        return { ...item, httpHeaders: undefined, url: localUri };
+        return (await getLocalUriForTrack(lookupTrackId, sourceId)) ?? null;
     } catch {
-        return item;
+        return null;
     }
 };

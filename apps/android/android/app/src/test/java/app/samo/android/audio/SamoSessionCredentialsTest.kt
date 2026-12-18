@@ -22,7 +22,7 @@ class SamoSessionCredentialsTest {
     private val away = "https://samo.example.net"
 
     private fun samo(url: String, credential: String, key: String? = "samo:srv-1") =
-        Connection(type = "samo", url = url, credential = credential, ndCredential = null, connectionKey = key)
+        Connection(type = "samo", url = url, credential = credential, connectionKey = key)
 
     private fun known(vararg connections: Connection) = Sessions.Known(connections.toList())
 

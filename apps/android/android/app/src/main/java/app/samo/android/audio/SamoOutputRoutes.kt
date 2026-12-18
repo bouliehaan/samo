@@ -43,29 +43,31 @@ internal class SamoOutputRoutes(
     return builder.build()
   }
 
-  fun ensureOutputRouteDiscovery(castContext: CastContext, selectedLocalOutputDeviceId: Int?, getCastStateMap: (Int?) -> com.facebook.react.bridge.WritableMap, getUnavailableCastStateMap: () -> com.facebook.react.bridge.WritableMap, emitOutputRoutes: (com.facebook.react.bridge.WritableMap) -> Unit) {
+  fun ensureOutputRouteDiscovery(castContext: CastContext, selectedLocalOutputDeviceId: () -> Int?, getCastStateMap: (Int?) -> com.facebook.react.bridge.WritableMap, getUnavailableCastStateMap: () -> com.facebook.react.bridge.WritableMap, emitOutputRoutes: (com.facebook.react.bridge.WritableMap) -> Unit) {
     val router = MediaRouter.getInstance(reactContext.applicationContext)
     outputRouteDiscoveryCallback?.let { router.removeCallback(it) }
 
+    // Read when each event arrives: the user can pick another output during
+    // the 90 s this runs, and the picker must not snap back to the old one.
     val callback = object : MediaRouter.Callback() {
       override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) {
-        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId, getCastStateMap, getUnavailableCastStateMap))
+        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId(), getCastStateMap, getUnavailableCastStateMap))
       }
 
       override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) {
-        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId, getCastStateMap, getUnavailableCastStateMap))
+        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId(), getCastStateMap, getUnavailableCastStateMap))
       }
 
       override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) {
-        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId, getCastStateMap, getUnavailableCastStateMap))
+        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId(), getCastStateMap, getUnavailableCastStateMap))
       }
 
       override fun onRouteSelected(router: MediaRouter, route: MediaRouter.RouteInfo, reason: Int) {
-        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId, getCastStateMap, getUnavailableCastStateMap))
+        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId(), getCastStateMap, getUnavailableCastStateMap))
       }
 
       override fun onRouteUnselected(router: MediaRouter, route: MediaRouter.RouteInfo, reason: Int) {
-        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId, getCastStateMap, getUnavailableCastStateMap))
+        emitOutputRoutes(getOutputRoutesMap(castContext, selectedLocalOutputDeviceId(), getCastStateMap, getUnavailableCastStateMap))
       }
     }
 
@@ -84,7 +86,7 @@ internal class SamoOutputRoutes(
     emitOutputRoutes(
       getOutputRoutesMap(
         castContext,
-        selectedLocalOutputDeviceId,
+        selectedLocalOutputDeviceId(),
         getCastStateMap,
         getUnavailableCastStateMap,
       ),

@@ -87,6 +87,16 @@ internal class SamoCastSessionManager(
   private var castListenersInstalled = false
   private var currentRemoteMediaClient: RemoteMediaClient? = null
 
+  /**
+   * Until then (uptime ms) a load is on its way to the receiver, which keeps
+   * reporting the item before it meanwhile: finished, when that one ended.
+   * Read as the NEW item ending, that skipped a song at every step of a cast
+   * queue. Cleared when the load answers; the time bounds an answer that
+   * never comes.
+   */
+  @Volatile private var loadPendingUntilMs = 0L
+  private var loadGeneration = 0L
+
   val castStateListener = CastStateListener { state ->
     host.emit("SamoAudioCastState", getCastStateMap(state))
   }
@@ -448,8 +458,11 @@ internal class SamoCastSessionManager(
       .setMediaInfo(mediaInfoBuilder.build())
       .build()
 
+    val generation = ++loadGeneration
+    loadPendingUntilMs = SystemClock.uptimeMillis() + 15_000L
     remoteMediaClient.load(loadRequest).setResultCallback { result ->
       mainHandler.post {
+        if (generation == loadGeneration) loadPendingUntilMs = 0L
         val activeCastSource = host.currentCastSource
         if (activeCastSource == null ||
           activeCastSource.id != source.id ||
@@ -536,7 +549,13 @@ internal class SamoCastSessionManager(
   }
 
   fun getCurrentCastPlaybackStatus(remoteMediaClient: RemoteMediaClient?): String {
-    if (remoteMediaClient == null || !remoteMediaClient.hasMediaSession()) {
+    if (remoteMediaClient == null) {
+      return "idle"
+    }
+    if (SystemClock.uptimeMillis() < loadPendingUntilMs) {
+      return "buffering"
+    }
+    if (!remoteMediaClient.hasMediaSession()) {
       return "idle"
     }
 

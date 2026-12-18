@@ -131,6 +131,7 @@ class SamoCatalogQueryModule(
                             putDouble("trackCount", row.trackCount.toDouble())
                             putDouble("detailCount", row.detailCount.toDouble())
                             putDouble("updatedAt", row.updatedAt.toDouble())
+                            row.changedAt?.let { putDouble("changedAt", it.toDouble()) }
                         },
                     )
                 }

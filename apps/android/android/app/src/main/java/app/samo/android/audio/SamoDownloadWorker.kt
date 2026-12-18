@@ -197,6 +197,9 @@ internal class SamoDownloadWorker(
                 }
                 giveWayToPlayer()
             }
+            // On the disk before it takes its name: a phone that loses power
+            // first can keep a finished file's name and lose what was in it.
+            output.fd.sync()
         }
         if (total != null && written < total) {
             // Ended early, without an error. Renaming this into place would pass

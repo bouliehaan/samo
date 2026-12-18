@@ -20,8 +20,6 @@
  */
 export type OfflinePreference = 'auto' | 'forced' | 'never';
 
-export type NetworkTransport = 'cellular' | 'ethernet' | 'none' | 'other' | 'wifi';
-
 /** Which of a server's configured addresses the app is currently talking to. */
 export type ActiveEndpointOrigin = 'local' | 'remote';
 
@@ -38,15 +36,11 @@ export type ServerReachability = 'reachable' | 'unknown' | 'unreachable';
 export interface NetworkFacts {
     /** Which address won the last endpoint selection, for the settings readout. */
     activeEndpointOrigin: ActiveEndpointOrigin | null;
-    /** True once the persisted preference has been read. */
-    hydrated: boolean;
-    /** The system's view: at least one validated internet route exists. */
+    /** The phone is on a network. Not whether the internet is behind it: the
+     *  server may be in the house, and that works without. */
     isDeviceOnline: boolean;
     offlinePreference: OfflinePreference;
     serverReachability: ServerReachability;
-    /** Current Wi-Fi name, or null when unknown (no permission, not on Wi-Fi). */
-    ssid: null | string;
-    transport: NetworkTransport;
 }
 
 export const deriveIsOffline = (facts: NetworkFacts): boolean => {

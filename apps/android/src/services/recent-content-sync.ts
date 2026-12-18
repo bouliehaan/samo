@@ -10,84 +10,57 @@ import {
     getRecentContentItemKey,
     isEligibleRecentlyPlayedSurfaceItem,
 } from './recent-content';
+import { samoFetch } from './samo-fetch';
 
-const samoFetch: typeof fetch = (url, init) => fetch(url, init);
+const SERVER_RECENTS_LIMIT = 48;
 
-const toRecentContentItem = (item: MobileHomeItem): AndroidRecentContentItem | null => {
-    if (!isEligibleRecentlyPlayedSurfaceItem(item)) {
-        return null;
-    }
-
-    const playedAt = item.lastPlayedAt;
-    if (!playedAt || playedAt <= 0) {
-        return null;
-    }
-
-    return {
-        item,
-        key: getRecentContentItemKey(item),
-        selectedAt: playedAt,
-    };
+/** What was played last, on any device. Details come from Home where it has the
+ *  same item, being the newer copy. */
+export const loadServerRecents = async (
+    authentication: ServerAuthenticationResult,
+    home: MobileHomeContent,
+): Promise<AndroidRecentContentItem[]> => {
+    const onHome = new Map<string, MobileHomeItem>(
+        home.sections.flatMap((section) =>
+            section.items.map((item) => [getRecentContentItemKey(item), item] as const),
+        ),
+    );
+    const played = await loadSamoRecentlyPlayedHomeItems(
+        authentication,
+        samoFetch,
+        SERVER_RECENTS_LIMIT,
+    );
+    return played.flatMap((serverItem) => {
+        const key = getRecentContentItemKey(serverItem);
+        const item = onHome.get(key) ?? serverItem;
+        return isEligibleRecentlyPlayedSurfaceItem(item) && item.lastPlayedAt
+            ? [{ item, key, selectedAt: item.lastPlayedAt }]
+            : [];
+    });
 };
 
-export const mergeServerRecentlyPlayedIntoRecents = async (
-    localItems: AndroidRecentContentItem[],
-    authentication: ServerAuthenticationResult | null,
-    homeContent?: MobileHomeContent,
-): Promise<AndroidRecentContentItem[]> => {
-    const freshByKey = new Map<string, MobileHomeItem>();
-    if (homeContent) {
-        for (const section of homeContent.sections) {
-            for (const item of section.items) {
-                freshByKey.set(getRecentContentItemKey(item), item);
-            }
-        }
-    }
-
-    const merged = localItems.filter((entry) =>
-        isEligibleRecentlyPlayedSurfaceItem(entry.item, { directSong: entry.directSong }),
+/**
+ * Add what was played elsewhere to what was played here.
+ *
+ * Items already on screen keep their place and are refreshed in it, so the shelf
+ * never reshuffles under somebody looking at it.
+ */
+export const mergeServerRecents = (
+    current: AndroidRecentContentItem[],
+    played: AndroidRecentContentItem[],
+): AndroidRecentContentItem[] => {
+    const merged = new Map(
+        current
+            .filter((entry) =>
+                isEligibleRecentlyPlayedSurfaceItem(entry.item, { directSong: entry.directSong }),
+            )
+            .map((entry) => [entry.key, entry]),
     );
-    // Preserve the order of items already on screen (first painted from disk) so
-    // this async server merge never reshuffles cards mid-session — the cold-boot
-    // "recently played shifts around and flashes" report. Existing items only
-    // get their payload/timestamp refreshed IN PLACE; genuinely-new server items
-    // are appended (they weren't visible, so adding them shifts nothing). New
-    // plays on THIS device still arrive at the top via recordRecentContentItem.
-    const mergedByKey = new Map(merged.map((entry) => [entry.key, entry]));
-    const orderedKeys = merged.map((entry) => entry.key);
-
-    if (authentication) {
-        let serverItems: MobileHomeItem[] = [];
-        try {
-            serverItems = await loadSamoRecentlyPlayedHomeItems(authentication, samoFetch, 48);
-        } catch {
-            // best effort
-        }
-
-        for (const serverItem of serverItems) {
-            const key = getRecentContentItemKey(serverItem);
-            const recentEntry = toRecentContentItem(
-                freshByKey.get(key) ?? serverItem,
-            );
-            if (!recentEntry) {
-                continue;
-            }
-
-            const existing = mergedByKey.get(key);
-            if (existing) {
-                if (recentEntry.selectedAt >= existing.selectedAt) {
-                    mergedByKey.set(key, {
-                        ...existing,
-                        item: recentEntry.item,
-                        selectedAt: recentEntry.selectedAt,
-                    });
-                }
-            } else {
-                mergedByKey.set(key, recentEntry);
-                orderedKeys.push(key);
-            }
+    for (const entry of played) {
+        const existing = merged.get(entry.key);
+        if (!existing || entry.selectedAt >= existing.selectedAt) {
+            merged.set(entry.key, { ...existing, ...entry });
         }
     }
-
-    return orderedKeys.map((key) => mergedByKey.get(key)!);
+    return [...merged.values()];
 };

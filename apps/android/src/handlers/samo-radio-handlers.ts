@@ -15,6 +15,7 @@ import { type MediaContextMenuKind } from '../contexts/media-context-menu';
 import { setContextMenuFeedback } from '../state/media-overlays';
 import { patchSamoRadioDeviceState, type SamoRadioTarget } from '../state/samo-radio';
 import { loadDetailForContextAction } from './queue-handlers';
+import { describeError } from '../utils/error-message';
 
 /**
  * "Play this over there" from a long-press menu.
@@ -75,7 +76,7 @@ const dispatchToDevice = async (
         setContextMenuFeedback(`Playing on ${deviceLabel(device)}`);
     } catch (error) {
         setContextMenuFeedback(
-            error instanceof Error ? error.message : `Could not reach ${deviceLabel(device)}.`,
+            describeError(error, `Could not reach ${deviceLabel(device)}.`),
         );
     }
 };
@@ -98,7 +99,7 @@ const tuneDeviceToStation = async (
         setContextMenuFeedback(`Playing on ${deviceLabel(device)}`);
     } catch (error) {
         setContextMenuFeedback(
-            error instanceof Error ? error.message : `Could not reach ${deviceLabel(device)}.`,
+            describeError(error, `Could not reach ${deviceLabel(device)}.`),
         );
     }
 };

@@ -5,7 +5,6 @@ import {
 } from '@samo/core/mobile';
 import {
     findServerAuthenticationForSource,
-    getFetch,
     getSamoChannel,
     getSamoChannelNowPlaying,
     previousSamoChannel,
@@ -25,6 +24,8 @@ import {
     setSamoChannelCommand,
     setSamoChannelNotice,
 } from '../state/samo-channel';
+import { describeError } from '../utils/error-message';
+import { samoFetch } from './samo-fetch';
 
 /**
  * Moving a samo channel's programming on, from the phone that is listening.
@@ -117,8 +118,8 @@ const refreshAiringLine = async (
 ): Promise<void> => {
     try {
         const [channel, nowPlaying] = await Promise.all([
-            getSamoChannel(getFetch(), authentication, channelId),
-            getSamoChannelNowPlaying(getFetch(), authentication, channelId),
+            getSamoChannel(samoFetch, authentication, channelId),
+            getSamoChannelNowPlaying(samoFetch, authentication, channelId),
         ]);
         setAndroidPlaybackState((current) =>
             current.status === 'idle' || current.item.id !== itemId
@@ -178,7 +179,7 @@ const moveProgramming = async (
         await reopenStream(item);
         void settled.then(() => refreshAiringLine(authentication, channelId, item.id));
     } catch (error) {
-        showNotice(error instanceof Error ? error.message : FAILURE[command]);
+        showNotice(describeError(error, FAILURE[command]));
     } finally {
         setSamoChannelCommand(null);
     }
@@ -187,7 +188,7 @@ const moveProgramming = async (
 /** Re-air the item before this one — a live pipe has no back-buffer to rewind. */
 export const previousSamoChannelProgramme = (): Promise<void> =>
     moveProgramming('previous', (authentication, channelId) =>
-        previousSamoChannel(getFetch(), authentication, channelId),
+        previousSamoChannel(samoFetch, authentication, channelId),
     );
 
 /**
@@ -198,5 +199,5 @@ export const previousSamoChannelProgramme = (): Promise<void> =>
  */
 export const skipSamoChannelProgramme = (scope: SamoChannelSkipScope = 'item'): Promise<void> =>
     moveProgramming(scope === 'kind' ? 'kind' : 'skip', (authentication, channelId) =>
-        skipSamoChannel(getFetch(), authentication, channelId, scope),
+        skipSamoChannel(samoFetch, authentication, channelId, scope),
     );

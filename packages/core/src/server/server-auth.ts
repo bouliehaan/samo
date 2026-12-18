@@ -36,11 +36,6 @@ export interface ServerAuthenticationResult {
     username: string;
 }
 
-
-export const getServerAuthenticationErrorMessage = (error: unknown) => {
-    return error instanceof Error ? error.message : 'Connection failed';
-};
-
 export const authenticateServerConnection = async (
     input: ServerAuthenticationInput,
 ): Promise<ServerAuthenticationResult> => {

@@ -1,7 +1,6 @@
 import {
     buildMobileSearchResultsFromItems,
     getMobileContentSource,
-    getMobileSearchErrorMessage,
     type MobileSearchItem,
     type MobileSearchResults,
     searchMobileContentAcrossServers,
@@ -10,6 +9,7 @@ import { type ServerAuthenticationResult } from '@samo/core/server';
 
 import { searchLocal } from './catalog/catalog-reads';
 import { isOfflineNow } from '../state/network-state';
+import { describeError } from '../utils/error-message';
 
 export type AndroidSearchState =
     | { message: string; query: string; status: 'error' }
@@ -42,7 +42,7 @@ export const loadAndroidSearchResults = async (
         };
     } catch (error) {
         return {
-            message: getMobileSearchErrorMessage(error),
+            message: describeError(error, 'Search failed'),
             query: trimmedQuery,
             status: 'error',
         };

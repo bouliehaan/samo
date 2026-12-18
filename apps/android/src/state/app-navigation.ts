@@ -12,16 +12,9 @@ const HOME_REFRESH_SCROLL_EPSILON = 5;
 
 import { type AndroidUtilityScreen } from '../types/app-navigation';
 import { type ViewAllRoute } from '../types/view-all';
-import {
-    EMPTY_LIBRARY_FULL_COLLECTIONS,
-    EMPTY_LIBRARY_RELEVANT_STATE,
-    EMPTY_MEDIA_TYPE_COLLECTIONS,
-    type LibraryFullCollectionsState,
-    type MediaTypeCollectionsState,
-} from '../types/library-tab';
+import { EMPTY_MEDIA_TYPE_COLLECTIONS, type MediaTypeCollectionsState } from '../types/library-tab';
 import { type AndroidFullCollectionState } from '../services/full-collection';
 import { type AndroidHomeContentState } from '../services/home-content';
-import { type AndroidLibraryRelevantState } from '../services/library-content';
 import { type AndroidMediaDetailState } from '../services/media-detail';
 import { type AndroidSearchState } from '../services/search-content';
 
@@ -52,8 +45,6 @@ export type AppNavigationState = {
     homeContentState: AndroidHomeContentState;
     isFullPlayerOpen: boolean;
     isSearchOverlayOpen: boolean;
-    libraryFullCollections: LibraryFullCollectionsState;
-    libraryRelevantState: AndroidLibraryRelevantState;
     mediaDetailKey: string | null;
     mediaDetailStack: MediaDetailFrame[];
     mediaDetailState: AndroidMediaDetailState;
@@ -74,8 +65,6 @@ export const initialAppNavigationState: AppNavigationState = {
     homeContentState: { status: 'idle' },
     isFullPlayerOpen: false,
     isSearchOverlayOpen: false,
-    libraryFullCollections: EMPTY_LIBRARY_FULL_COLLECTIONS,
-    libraryRelevantState: EMPTY_LIBRARY_RELEVANT_STATE,
     mediaDetailKey: null,
     mediaDetailStack: [],
     mediaDetailState: { status: 'idle' },
@@ -108,18 +97,6 @@ export type AppNavigationAction =
       }
     | { type: 'set-full-player-open'; isFullPlayerOpen: boolean }
     | { type: 'set-search-overlay-open'; isSearchOverlayOpen: boolean }
-    | {
-          type: 'set-library-full-collections';
-          libraryFullCollections:
-              | LibraryFullCollectionsState
-              | ((current: LibraryFullCollectionsState) => LibraryFullCollectionsState);
-      }
-    | {
-          type: 'set-library-relevant';
-          libraryRelevantState:
-              | AndroidLibraryRelevantState
-              | ((current: AndroidLibraryRelevantState) => AndroidLibraryRelevantState);
-      }
     | {
           type: 'set-media-detail';
           mediaDetailState:
@@ -188,23 +165,6 @@ export const appNavigationReducer = (
             return { ...state, isFullPlayerOpen: action.isFullPlayerOpen };
         case 'set-search-overlay-open':
             return { ...state, isSearchOverlayOpen: action.isSearchOverlayOpen };
-        case 'set-library-full-collections':
-            return {
-                ...state,
-                libraryFullCollections:
-                    typeof action.libraryFullCollections === 'function'
-                        ? action.libraryFullCollections(state.libraryFullCollections)
-                        : action.libraryFullCollections,
-            };
-        case 'set-library-relevant': {
-            const libraryRelevantState =
-                typeof action.libraryRelevantState === 'function'
-                    ? action.libraryRelevantState(state.libraryRelevantState)
-                    : action.libraryRelevantState;
-            return libraryRelevantState === state.libraryRelevantState
-                ? state
-                : { ...state, libraryRelevantState };
-        }
         case 'set-media-detail':
             return {
                 ...state,
@@ -402,18 +362,6 @@ const setViewAllFullState = (
         | ((current: AndroidFullCollectionState) => AndroidFullCollectionState),
 ) => dispatchAppNavigation({ type: 'set-view-all-full', viewAllFullState });
 
-const setLibraryFullCollections = (
-    libraryFullCollections:
-        | LibraryFullCollectionsState
-        | ((current: LibraryFullCollectionsState) => LibraryFullCollectionsState),
-) => dispatchAppNavigation({ type: 'set-library-full-collections', libraryFullCollections });
-
-const setLibraryRelevantState = (
-    libraryRelevantState:
-        | AndroidLibraryRelevantState
-        | ((current: AndroidLibraryRelevantState) => AndroidLibraryRelevantState),
-) => dispatchAppNavigation({ type: 'set-library-relevant', libraryRelevantState });
-
 const setMediaTypeCollections = (
     mediaTypeCollections:
         | MediaTypeCollectionsState
@@ -524,8 +472,6 @@ export {
     setHomeContentState,
     setIsFullPlayerOpen,
     setIsSearchOverlayOpen,
-    setLibraryFullCollections,
-    setLibraryRelevantState,
     setMediaDetailState,
     setMediaTypeCollections,
     setSearchOverlayQuery,

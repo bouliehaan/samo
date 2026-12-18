@@ -17,6 +17,8 @@ export interface CatalogSyncCounts {
 }
 
 export interface CatalogSyncState {
+    /** When a sync last changed what the mirror holds; absent until one has. */
+    changedAt?: number;
     detailCount: number;
     error?: string;
     itemCount: number;
@@ -45,6 +47,7 @@ const defaultState = (sourceId: string): CatalogSyncState => ({
 });
 
 const rowToState = (row: {
+    changedAt?: number;
     detailCount: number;
     error?: string;
     itemCount: number;
@@ -55,6 +58,7 @@ const rowToState = (row: {
     trackCount: number;
     updatedAt: number;
 }): CatalogSyncState => ({
+    changedAt: row.changedAt,
     detailCount: row.detailCount,
     error: row.error,
     itemCount: row.itemCount,

@@ -8,6 +8,7 @@ import {
 import {
     type AndroidRecentContentSourceItem,
     getRecentContentItemKey,
+    loadPersistedRecentContentItems,
     type RecentContentRecordOptions,
     savePersistedRecentContentItems,
     upsertRecentContentItem,
@@ -16,19 +17,29 @@ import { setRecentContentItems } from '../state/app-session';
 import { detailHasHiRes } from '../utils/media-quality';
 import { dedupeRecentContentItemsByAlbumIdentity } from '../utils/recent-content-dedupe';
 
+let hydration: null | Promise<void> = null;
+
+/** Bring back what was played before this launch. Read once; whatever wants to
+ *  add to it waits, or it would save a list without the old ones in it. */
+export const hydrateRecentContent = (): Promise<void> =>
+    (hydration ??= loadPersistedRecentContentItems().then(setRecentContentItems));
+
 export const recordRecentContentItem = (
     item: AndroidRecentContentSourceItem,
     options?: RecentContentRecordOptions,
 ): void => {
-    setRecentContentItems((current) => {
-        const nextItems = dedupeRecentContentItemsByAlbumIdentity(
-            upsertRecentContentItem(current, item, Date.now(), options),
-        );
+    const playedAt = Date.now();
+    void hydrateRecentContent().then(() =>
+        setRecentContentItems((current) => {
+            const nextItems = dedupeRecentContentItemsByAlbumIdentity(
+                upsertRecentContentItem(current, item, playedAt, options),
+            );
 
-        void savePersistedRecentContentItems(nextItems);
+            void savePersistedRecentContentItems(nextItems);
 
-        return nextItems;
-    });
+            return nextItems;
+        }),
+    );
 };
 
 /** Backfill quality/artwork/subtitle onto a recents entry from its loaded

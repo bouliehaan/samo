@@ -9,8 +9,7 @@ import { isLanServerUrl } from '../utils/auth-url';
 import { safeParseJson } from '../utils/json';
 
 /**
- * The addresses one server can be reached at, and the hint for choosing
- * between them.
+ * The addresses one server can be reached at.
  *
  * Kept OUT of the credential record on purpose. That record lives in
  * SecureStore behind a strict validator whose job is to refuse anything
@@ -20,15 +19,6 @@ import { safeParseJson } from '../utils/json';
  * address, the one you logged in with".
  */
 export interface ServerEndpointProfile {
-    /** Wi-Fi network on which the local address is the right one. Optional: the
-     *  reachability probe decides on its own when this is absent. */
-    homeSsid?: string;
-    /**
-     * Which address worked last time. Purely a latency optimisation — it is
-     * tried first so the steady state is one fast probe instead of waiting out
-     * a dropped-packet timeout on an address that is not on this network.
-     */
-    lastUsedKind?: 'local' | 'remote';
     /** LAN address. Fast and free when the device is on the same network. */
     localUrl?: string;
     /** Address that works from anywhere — a tunnel, a reverse proxy, a VPS. */
@@ -51,22 +41,12 @@ const normalizeProfile = (value: unknown): ServerEndpointProfile | undefined => 
     if (!isRecord(value)) {
         return undefined;
     }
-    const homeSsid = typeof value.homeSsid === 'string' ? value.homeSsid.trim() : '';
-    const lastUsedKind =
-        value.lastUsedKind === 'local' || value.lastUsedKind === 'remote'
-            ? value.lastUsedKind
-            : undefined;
-    const profile: ServerEndpointProfile = {
-        ...(homeSsid ? { homeSsid } : {}),
-        ...(lastUsedKind ? { lastUsedKind } : {}),
-        ...(readUrl(value.localUrl) ? { localUrl: readUrl(value.localUrl) } : {}),
-        ...(readUrl(value.remoteUrl) ? { remoteUrl: readUrl(value.remoteUrl) } : {}),
-    };
-    return profile;
+    const localUrl = readUrl(value.localUrl);
+    const remoteUrl = readUrl(value.remoteUrl);
+    return { ...(localUrl ? { localUrl } : {}), ...(remoteUrl ? { remoteUrl } : {}) };
 };
 
-// One in-memory copy, loaded once. Selection reads this on every network
-// change and every foreground, and none of those should be waiting on a file.
+// One in-memory copy, loaded once.
 let cache: ProfileMap | null = null;
 let loading: Promise<ProfileMap> | null = null;
 
@@ -99,26 +79,18 @@ const persist = async (map: ProfileMap): Promise<void> => {
     await fsSetItem(KEY, JSON.stringify(map));
 };
 
-/** Synchronous read for hot paths, valid once {@link loadEndpointProfiles} has
- *  resolved. Returns an empty profile rather than null so callers never branch. */
-export const peekEndpointProfile = (
-    authentication: null | ServerAuthenticationResult,
-): ServerEndpointProfile => {
-    if (!authentication || !cache) {
-        return {};
-    }
-    return cache[getServerConnectionKey(authentication)] ?? {};
-};
-
-export const loadEndpointProfiles = async (): Promise<void> => {
-    await loadAll();
-};
+const slotFor = (url: string): keyof ServerEndpointProfile =>
+    isLanServerUrl(url) ? 'localUrl' : 'remoteUrl';
 
 export const getEndpointProfile = async (
     authentication: ServerAuthenticationResult,
 ): Promise<ServerEndpointProfile> => {
     const all = await loadAll();
-    return all[getServerConnectionKey(authentication)] ?? {};
+    return (
+        all[getServerConnectionKey(authentication)] ?? {
+            [slotFor(authentication.url)]: normalizeBaseUrl(authentication.url),
+        }
+    );
 };
 
 export const updateEndpointProfile = async (
@@ -127,7 +99,7 @@ export const updateEndpointProfile = async (
 ): Promise<ServerEndpointProfile> => {
     const all = await loadAll();
     const key = getServerConnectionKey(authentication);
-    const next: ServerEndpointProfile = { ...(all[key] ?? {}) };
+    const next = { ...(await getEndpointProfile(authentication)) };
 
     for (const [field, value] of Object.entries(patch) as Array<
         [keyof ServerEndpointProfile, string | undefined]
@@ -137,10 +109,7 @@ export const updateEndpointProfile = async (
         } else {
             // URLs are stored normalized so an accidental trailing slash can't
             // make the same address look like a different one.
-            (next[field] as string) =
-                field === 'localUrl' || field === 'remoteUrl'
-                    ? normalizeBaseUrl(value)
-                    : value.trim();
+            next[field] = normalizeBaseUrl(value);
         }
     }
 
@@ -161,28 +130,10 @@ export const forgetEndpointProfile = async (
     await persist(next);
 };
 
-/**
- * File the address a user just logged in with into the slot it belongs in.
- *
- * Runs on connect and on restore, so a server set up before this existed picks
- * up a profile the first time it is used rather than needing the user to go
- * and fill one in. Never overwrites a slot that already holds something — the
- * user's own edits win.
- */
-export const ensureEndpointProfileForConnection = async (
+/** File the address somebody just signed in at. It works, and it is the newest
+ *  thing they have said about where the server is, so it replaces what the slot
+ *  held: a server that got a new address at home is found there again. */
+export const rememberSignInAddress = (
     authentication: ServerAuthenticationResult,
-): Promise<ServerEndpointProfile> => {
-    const existing = await getEndpointProfile(authentication);
-    const url = normalizeBaseUrl(authentication.url);
-
-    if (!url || existing.localUrl === url || existing.remoteUrl === url) {
-        return existing;
-    }
-
-    const slot: keyof ServerEndpointProfile = isLanServerUrl(url) ? 'localUrl' : 'remoteUrl';
-    if (existing[slot]) {
-        return existing;
-    }
-
-    return updateEndpointProfile(authentication, { [slot]: url });
-};
+): Promise<ServerEndpointProfile> =>
+    updateEndpointProfile(authentication, { [slotFor(authentication.url)]: authentication.url });

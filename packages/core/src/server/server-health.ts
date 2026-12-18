@@ -1,6 +1,13 @@
 import { type ServerAuthenticationResult } from './server-auth';
 import { formatServerCapabilities } from './server-capabilities';
-import { getFetch, normalizeBaseUrl, type SamoFetch } from './server-http';
+import {
+    getFetch,
+    isServerUnreachableError,
+    normalizeBaseUrl,
+    requestJson,
+    type SamoFetch,
+    SamoHttpError,
+} from './server-http';
 import { getSamoBearerToken, getSamoCapabilities, getSamoSetupStatus } from './server-samo';
 
 export enum ServerConnectionHealthStatus {
@@ -25,59 +32,24 @@ export interface ServerConnectionHealthResult {
     status: ServerConnectionHealthStatus;
 }
 
-class ServerHealthResponseError extends Error {
-    statusCode: number;
-
-    constructor(message: string, statusCode: number) {
-        super(message);
-        this.statusCode = statusCode;
-    }
-}
-
-const getResponseFailureStatus = (statusCode: number) => {
-    if (statusCode === 401 || statusCode === 403) {
+/**
+ * What a failed check says about the session.
+ *
+ * Only the server's own 401 ends one: the app signs out on it. Anything else
+ * that refuses (a firewall's 403, a captive portal) is in the way of the server
+ * rather than speaking for it.
+ */
+const getFailureStatus = (error: unknown): ServerConnectionHealthStatus => {
+    if (error instanceof SamoHttpError && error.status === 401) {
         return ServerConnectionHealthStatus.UNAUTHORIZED;
     }
-
-    return ServerConnectionHealthStatus.ERROR;
+    return isServerUnreachableError(error)
+        ? ServerConnectionHealthStatus.UNREACHABLE
+        : ServerConnectionHealthStatus.ERROR;
 };
 
-const getNetworkFailureStatus = (error: unknown) => {
-    if (error instanceof ServerHealthResponseError) {
-        return getResponseFailureStatus(error.statusCode);
-    }
-
-    const message = error instanceof Error ? error.message.toLowerCase() : '';
-
-    if (
-        message.includes('network') ||
-        message.includes('failed to fetch') ||
-        message.includes('timeout') ||
-        message.includes('timed out') ||
-        message.includes('offline')
-    ) {
-        return ServerConnectionHealthStatus.UNREACHABLE;
-    }
-
-    return ServerConnectionHealthStatus.ERROR;
-};
-
-const getErrorMessage = (error: unknown) => {
-    if (error instanceof ServerHealthResponseError) {
-        return error.message;
-    }
-
-    return error instanceof Error ? error.message : 'Server health check failed';
-};
-
-const assertOkResponse = (response: { ok: boolean; status: number }, label: string) => {
-    if (!response.ok) {
-        throw new ServerHealthResponseError(
-            `${label} failed (${response.status})`,
-            response.status,
-        );
-    }
-};
+const getErrorMessage = (error: unknown) =>
+    error instanceof Error ? error.message : 'Server health check failed';
 
 const checkSamoHealth = async (
     authentication: ServerAuthenticationResult,
@@ -87,15 +59,12 @@ const checkSamoHealth = async (
     const setup = await getSamoSetupStatus(fetcher, baseUrl);
 
     if (setup.needsSetup) {
-        throw new ServerHealthResponseError('samo Server setup is not finished.', 503);
+        throw new Error('samo Server setup is not finished.');
     }
 
-    const response = await fetcher(`${baseUrl}/api/v1/users/me`, {
+    await requestJson(fetcher, `${baseUrl}/api/v1/users/me`, {
         headers: { Authorization: `Bearer ${getSamoBearerToken(authentication)}` },
-        method: 'GET',
     });
-
-    assertOkResponse(response, 'samo Server user check');
 
     const capabilities = getSamoCapabilities();
 
@@ -148,7 +117,7 @@ export const checkServerConnectionHealth = async ({
             checkedAt,
             message: getErrorMessage(error),
             ok: false,
-            status: getNetworkFailureStatus(error),
+            status: getFailureStatus(error),
         };
     }
 };

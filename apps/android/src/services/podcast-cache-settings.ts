@@ -1,6 +1,5 @@
 import {
     clearSamoPodcastCache,
-    getFetch,
     getSamoPodcastCacheSummary,
     getSamoPodcastPrewarm,
     setSamoPodcastCacheLimit,
@@ -8,6 +7,8 @@ import {
     type SamoPodcastCacheSummary,
     type ServerAuthenticationResult,
 } from '@samo/core/server';
+
+import { samoFetch } from './samo-fetch';
 
 /**
  * Admin-facing podcast cache controls for the Settings screen: how many newest
@@ -26,10 +27,9 @@ export interface PodcastCacheState {
 type SamoAuth = Pick<ServerAuthenticationResult, 'credential' | 'url'>;
 
 export const loadPodcastCacheState = async (auth: SamoAuth): Promise<PodcastCacheState> => {
-    const fetcher = getFetch();
     const [summary, prewarm] = await Promise.all([
-        getSamoPodcastCacheSummary(fetcher, auth),
-        getSamoPodcastPrewarm(fetcher, auth),
+        getSamoPodcastCacheSummary(samoFetch, auth),
+        getSamoPodcastPrewarm(samoFetch, auth),
     ]);
     return {
         episodeCount: summary.episodeCount,
@@ -41,15 +41,15 @@ export const loadPodcastCacheState = async (auth: SamoAuth): Promise<PodcastCach
 };
 
 export const updatePodcastPrewarmCount = async (auth: SamoAuth, count: number): Promise<void> => {
-    await setSamoPodcastPrewarm(getFetch(), auth, count);
+    await setSamoPodcastPrewarm(samoFetch, auth, count);
 };
 
 export const updatePodcastCacheLimit = async (auth: SamoAuth, maxBytes: number): Promise<void> => {
-    await setSamoPodcastCacheLimit(getFetch(), auth, maxBytes);
+    await setSamoPodcastCacheLimit(samoFetch, auth, maxBytes);
 };
 
 export const clearAllPodcastCache = async (auth: SamoAuth): Promise<void> => {
-    await clearSamoPodcastCache(getFetch(), auth);
+    await clearSamoPodcastCache(samoFetch, auth);
 };
 
 export type { SamoPodcastCacheSummary };

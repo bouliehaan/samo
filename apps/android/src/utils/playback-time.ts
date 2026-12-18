@@ -249,6 +249,18 @@ export const getDisplayPositionMs = (
         ? getTimelinePositionSeconds(item, filePositionMs) * 1000
         : filePositionMs ?? 0;
 
+/**
+ * An item with nothing loaded, as an earlier run left it, is shown where Play
+ * will start it: at its saved place, a book's on the book's timeline.
+ */
+export const getRestingPositionMs = (item: MobilePlayableAudio): number =>
+    getDisplayPositionMs(item, Math.max(0, item.initialPositionSeconds ?? 0) * 1000);
+
+export const getRestingDurationMs = (item: MobilePlayableAudio): number =>
+    (usesTimelinePlaybackPosition(item)
+        ? getPlaybackItemTimelineDurationMs(item)
+        : getPlaybackItemDurationMs(item)) ?? 0;
+
 export const getCurrentTimelineSegmentIndex = (
     segments: MobilePlaybackSegment[],
     positionSeconds: number,

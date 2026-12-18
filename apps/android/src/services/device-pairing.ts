@@ -1,7 +1,5 @@
 import { AppState } from 'react-native';
 import {
-    adaptNativeFetch,
-    getFetch,
     getSamoSetupStatus,
     isRetryableTransportError,
     pollSamoDevicePairing,
@@ -9,7 +7,6 @@ import {
     startSamoDevicePairing,
     type SamoDevicePairing,
     type SamoDevicePairingPoll,
-    type SamoFetch,
 } from '@samo/core/server';
 
 import {
@@ -18,6 +15,7 @@ import {
     setDevicePairing,
     type DevicePairingFailure,
 } from '../state/device-pairing';
+import { nativeFetch, samoFetch } from './samo-fetch';
 import { acceptServerAuthentication } from './server-session';
 
 /**
@@ -59,14 +57,13 @@ export const startDevicePairing = async (serverUrl: string): Promise<void> => {
     cancelDevicePairing();
     const run = generation;
     const isCurrent = () => run === generation;
-    const fetcher = adaptNativeFetch(fetch);
 
     setDevicePairing({ status: 'requesting', serverUrl });
     let request: SamoDevicePairing;
     try {
-        request = await startSamoDevicePairing(serverUrl, fetcher);
+        request = await startSamoDevicePairing(serverUrl, nativeFetch);
     } catch (error) {
-        const reason = await classifyStartFailure(serverUrl, error, fetcher);
+        const reason = await classifyStartFailure(serverUrl, error);
         if (isCurrent()) {
             setDevicePairing({ status: 'failed', serverUrl, reason });
         }
@@ -114,7 +111,7 @@ export const startDevicePairing = async (serverUrl: string): Promise<void> => {
         }
         let result: SamoDevicePairingPoll;
         try {
-            result = await pollSamoDevicePairing(serverUrl, request.deviceCode, fetcher);
+            result = await pollSamoDevicePairing(serverUrl, request.deviceCode, nativeFetch);
         } catch (error) {
             if (!isCurrent()) {
                 return;
@@ -177,7 +174,6 @@ export const retryDevicePairing = (): void => {
 const classifyStartFailure = async (
     serverUrl: string,
     error: unknown,
-    fetcher: SamoFetch,
 ): Promise<DevicePairingFailure> => {
     if (!(error instanceof SamoHttpError)) {
         return isRetryableTransportError(error) ? 'unreachable' : 'failed';
@@ -192,7 +188,7 @@ const classifyStartFailure = async (
     }
     // A server with no accounts yet answers 503, and so does a proxy in front of
     // one that is down. Ask, as password login does, only now that it failed.
-    const setup = await getSamoSetupStatus(getFetch(fetcher), serverUrl).catch(() => undefined);
+    const setup = await getSamoSetupStatus(samoFetch, serverUrl).catch(() => undefined);
     if (setup?.needsSetup) {
         return 'not-set-up';
     }

@@ -1,208 +1,171 @@
-import {
-    getSamoClientId,
-    type ServerAuthenticationResult,
-    setSamoClientLabel,
-} from '@samo/core/server';
-import { AppState, type NativeEventSubscription } from 'react-native';
+import { getSamoClientId, setSamoClientLabel } from '@samo/core/server';
+import { AppState } from 'react-native';
 
+import { getAuthSession, subscribeAuthSession } from '../state/auth-session';
+import { isOfflineNow, subscribeNetworkState } from '../state/network-state';
+import { safeParseJson } from '../utils/json';
 import { triggerCatalogSyncNow } from './headless-catalog-sync';
-import { isOfflineNow } from '../state/network-state';
+import { findServer } from './server-address';
 
 /**
  * Live catalog-change notifications, for as long as the app is in front.
  *
- * The phone learns about the rest of the world through a WorkManager sync that
- * runs every 30 minutes. That is the right shape for a backgrounded app — it
- * survives the process dying, and it costs nothing while the screen is off —
- * but it is a poor answer to "I just edited this playlist on the desktop and
- * the phone is in my other hand": the edit is real, the server knows, and the
- * phone waits out the interval.
+ * The phone learns about the rest of the world through a sync that runs every 30
+ * minutes. That is the right shape for an app in the background, and a poor
+ * answer to "I just edited this playlist on the desktop and the phone is in my
+ * other hand". So while the app is open it listens to the server, and a change
+ * made elsewhere starts the same sync the app's own edits do.
  *
- * So this is deliberately NOT a replacement for the sync. It is a foreground
- * accelerator: while the app is open, a change on another device pokes the same
- * one-shot sync the app's own edits do, and everything downstream — the mirror
- * write, the post-sync cache drop, the Home and Library re-derive — is the path
- * that already exists. Backgrounded, this closes and the periodic sync is once
- * again the whole story.
+ * The open connection doubles as the way to notice that the server is gone: it
+ * drops, or goes quiet, and the address check is asked what that means.
  *
- * Nothing here is load-bearing. A server too old to have the endpoint, a
- * dropped connection, a missed event: each costs freshness until the next
- * periodic sync, which is exactly where the app was before.
+ * A server too old to have the stream costs freshness until the next periodic
+ * sync, nothing more.
  */
 
 // Names this device in the server's log and in the origin echo. The random
 // suffix is what makes the id unique; this only makes it readable.
 setSamoClientLabel('android');
 
-const RECONNECT_DELAY_MS = 5_000;
 /** Ignore repeat notifications inside this window — an import or a scan can
  *  announce many changes, and they all resolve to the same one sync. */
 const COALESCE_MS = 1_500;
+/** The server answers at once, and then says something every 25 seconds. */
+const ANSWER_MS = 15_000;
+const SILENCE_MS = 70_000;
+const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
 
-interface StreamState {
-    appStateSubscription: NativeEventSubscription | null;
-    auth: ServerAuthenticationResult | null;
-    coalesceTimer: null | ReturnType<typeof setTimeout>;
-    reconnectTimer: null | ReturnType<typeof setTimeout>;
-    request: null | XMLHttpRequest;
-}
+let request: null | XMLHttpRequest = null;
+/** The server and session being listened to; null when there is none to. */
+let listeningTo: null | string = null;
+let failures = 0;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+let syncTimer: ReturnType<typeof setTimeout> | undefined;
 
-const state: StreamState = {
-    appStateSubscription: null,
-    auth: null,
-    coalesceTimer: null,
-    reconnectTimer: null,
-    request: null,
-};
-
-const onCatalogChanged = (): void => {
-    if (state.coalesceTimer) {
-        return;
-    }
-    state.coalesceTimer = setTimeout(() => {
-        state.coalesceTimer = null;
+const syncSoon = (): void => {
+    syncTimer ??= setTimeout(() => {
+        syncTimer = undefined;
         void triggerCatalogSyncNow();
     }, COALESCE_MS);
 };
 
 /**
- * Handle one SSE frame.
- *
- * Frames arrive as `event: <type>\ndata: <json>\n\n`; the server documents that
- * the JSON never contains a raw newline, so there is no multi-line folding to
- * handle. The heartbeat and settle frames are SSE comments with no `data:` line
- * and fall through as nothing.
+ * Handle one SSE frame: `event: <type>\ndata: <json>\n\n`. The server documents
+ * that the JSON never contains a raw newline, so there is no folding to undo.
+ * Heartbeats are comments, and fall through as nothing.
  */
 const handleFrame = (frame: string): void => {
-    let type = '';
-    let data = '';
-    for (const line of frame.split('\n')) {
-        if (line.startsWith('event:')) {
-            type = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-            data = line.slice(5).trim();
-        }
-    }
-    if (type !== 'catalog-changed' || !data) {
+    const field = (name: string) =>
+        frame
+            .split('\n')
+            .find((line) => line.startsWith(`${name}:`))
+            ?.slice(name.length + 1)
+            .trim();
+
+    if (field('event') !== 'catalog-changed') {
         return;
     }
-    try {
-        const change = JSON.parse(data) as { origin?: string };
-        // This device's own edit. It has already invalidated what it needed to
-        // and kicked its own sync; re-syncing on the echo is pure round trip.
-        if (change.origin && change.origin === getSamoClientId()) {
+    // This device's own edit. It has already invalidated what it needed to and
+    // kicked its own sync; re-syncing on the echo is pure round trip.
+    const change = safeParseJson<{ origin?: string }>(field('data') ?? '');
+    if (change?.origin !== getSamoClientId()) {
+        syncSoon();
+    }
+};
+
+const close = (): void => {
+    const open = request;
+    // Let go first: aborting reports back as a drop.
+    request = null;
+    open?.abort();
+    clearTimeout(retryTimer);
+    clearTimeout(silenceTimer);
+};
+
+const dropped = (): void => {
+    close();
+    retryTimer = setTimeout(open, Math.min(RETRY_MIN_MS * 2 ** failures, RETRY_MAX_MS));
+    failures += 1;
+    void findServer();
+};
+
+const open = (): void => {
+    const { serverConnection } = getAuthSession();
+    if (!serverConnection) {
+        return;
+    }
+
+    // XMLHttpRequest rather than fetch: it hands over the bytes so far as they
+    // come in, which is all a response that never ends has to give.
+    const stream = new XMLHttpRequest();
+    request = stream;
+    let read = 0;
+
+    silenceTimer = setTimeout(dropped, ANSWER_MS);
+    stream.onreadystatechange = () => {
+        if (request !== stream) {
             return;
         }
-    } catch {
-        // An unreadable frame still means SOMETHING changed. Syncing is the
-        // safe reading of it.
-    }
-    onCatalogChanged();
-};
-
-const closeRequest = (): void => {
-    if (state.request) {
-        // Detach first: abort() fires onreadystatechange, and the handler would
-        // otherwise queue a reconnect for a stream we are deliberately closing.
-        state.request.onreadystatechange = null;
-        try {
-            state.request.abort();
-        } catch {
-            // already dead
-        }
-        state.request = null;
-    }
-    if (state.reconnectTimer) {
-        clearTimeout(state.reconnectTimer);
-        state.reconnectTimer = null;
-    }
-};
-
-const scheduleReconnect = (): void => {
-    if (state.reconnectTimer || !state.auth || AppState.currentState !== 'active') {
-        return;
-    }
-    state.reconnectTimer = setTimeout(() => {
-        state.reconnectTimer = null;
-        connect();
-    }, RECONNECT_DELAY_MS);
-};
-
-const connect = (): void => {
-    const auth = state.auth;
-    if (!auth || state.request || AppState.currentState !== 'active' || isOfflineNow()) {
-        return;
-    }
-
-    // XMLHttpRequest rather than fetch: React Native's fetch has no streaming
-    // response body, so a never-ending response never resolves. XHR exposes the
-    // bytes so far as `responseText` during LOADING, which is enough to read
-    // frames off as they land.
-    const request = new XMLHttpRequest();
-    state.request = request;
-    let consumed = 0;
-
-    request.onreadystatechange = () => {
-        if (state.request !== request) {
-            return;
-        }
-        if (request.readyState === 3 || request.readyState === 4) {
-            const text = request.responseText ?? '';
-            let separator = text.indexOf('\n\n', consumed);
-            while (separator !== -1) {
-                handleFrame(text.slice(consumed, separator));
-                consumed = separator + 2;
-                separator = text.indexOf('\n\n', consumed);
+        if (stream.readyState === XMLHttpRequest.DONE) {
+            if (stream.status >= 400 && stream.status < 500) {
+                // Not a thing this server has, or not for this session. Asking
+                // again would be told the same.
+                close();
+            } else {
+                dropped();
             }
+            return;
         }
-        if (request.readyState === 4) {
-            state.request = null;
-            scheduleReconnect();
+        if (stream.readyState !== XMLHttpRequest.LOADING || stream.status !== 200) {
+            return;
+        }
+
+        clearTimeout(silenceTimer);
+        silenceTimer = setTimeout(dropped, SILENCE_MS);
+        if (read === 0) {
+            // Anything can have changed while nobody was listening.
+            failures = 0;
+            syncSoon();
+        }
+        for (;;) {
+            const end = stream.responseText.indexOf('\n\n', read);
+            if (end < 0) {
+                break;
+            }
+            handleFrame(stream.responseText.slice(read, end));
+            read = end + 2;
         }
     };
+    stream.open('GET', `${serverConnection.url}/api/v1/catalog/events`);
+    stream.setRequestHeader('Authorization', `Bearer ${serverConnection.credential}`);
+    stream.setRequestHeader('Accept', 'text/event-stream');
+    stream.send();
+};
 
-    try {
-        request.open('GET', `${auth.url.replace(/\/+$/, '')}/api/v1/catalog/events`);
-        request.setRequestHeader('Authorization', `Bearer ${auth.credential}`);
-        request.setRequestHeader('Accept', 'text/event-stream');
-        request.send();
-    } catch {
-        state.request = null;
-        scheduleReconnect();
+const update = (): void => {
+    const { serverConnection } = getAuthSession();
+    const wanted =
+        serverConnection && AppState.currentState === 'active' && !isOfflineNow()
+            ? `${serverConnection.url} ${serverConnection.credential}`
+            : null;
+    if (wanted === listeningTo) {
+        return;
+    }
+    listeningTo = wanted;
+    close();
+    failures = 0;
+    if (wanted) {
+        open();
     }
 };
 
-/**
- * Follow `auth`'s catalog-change stream while the app is in front. Pass null to
- * stop (sign-out, or a server that is no longer the current one).
- */
-export const startCatalogChangeStream = (auth: null | ServerAuthenticationResult): void => {
-    closeRequest();
-    state.auth = auth;
-
-    if (!state.appStateSubscription) {
-        state.appStateSubscription = AppState.addEventListener('change', (next) => {
-            if (next === 'active') {
-                connect();
-            } else {
-                // Nothing to accelerate while the app is not being looked at,
-                // and a socket held open across a sleep is a socket the OS will
-                // kill anyway. The periodic sync covers the gap.
-                closeRequest();
-            }
-        });
-    }
-
-    connect();
-};
-
-export const stopCatalogChangeStream = (): void => {
-    closeRequest();
-    state.auth = null;
-    if (state.coalesceTimer) {
-        clearTimeout(state.coalesceTimer);
-        state.coalesceTimer = null;
-    }
-    state.appStateSubscription?.remove();
-    state.appStateSubscription = null;
+/** Listen from now on, whenever there is a server to listen to and the app is
+ *  being looked at. Called once, at boot. */
+export const followCatalogChanges = (): void => {
+    AppState.addEventListener('change', update);
+    subscribeAuthSession(update);
+    subscribeNetworkState(update);
+    update();
 };

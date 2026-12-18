@@ -1,5 +1,4 @@
 import {
-    getFetch,
     reconcileServerAuthentication,
     revokeSamoCredential,
     type ServerAuthenticationResult,
@@ -19,23 +18,21 @@ import {
     setServerUrl,
     setUsername,
 } from '../state/auth-session';
-import { whenNetworkHydrated } from '../state/network-state';
-import { isOfflineNow, setServerReachability } from '../state/network-state';
+import { isOfflineNow, setServerReachability, whenNetworkHydrated } from '../state/network-state';
 import { addDefaultHttpScheme, DEFAULT_SERVER_URL, hasServerUrlTarget } from '../utils/auth-url';
+import { androidLog } from '../utils/log';
 import { cancelCatalogArtworkPrefetch } from './artwork-prefetch';
-import { refreshActiveEndpoint } from './endpoint-selection';
 import { loadHomeForConnection } from './home-flow';
-import {
-    ensureEndpointProfileForConnection,
-    forgetEndpointProfile,
-    loadEndpointProfiles,
-} from './server-endpoints';
-import { syncCatalogAuthMirror, triggerCatalogSyncNow } from './headless-catalog-sync';
+import { loadServerFavorites } from './media-favorites';
+import { findServer } from './server-address';
+import { forgetEndpointProfile, rememberSignInAddress } from './server-endpoints';
+import { triggerCatalogSyncNow } from './headless-catalog-sync';
+import { samoFetch } from './samo-fetch';
 import {
     getPersistedServerAuthKey,
-    loadPersistedServerAuth,
-    loadPersistedServerAuthsWithMeta,
-    savePersistedServerAuths,
+    loadServerSession,
+    mirrorServerSession,
+    saveServerSession,
 } from './persisted-server';
 import { authenticateServer } from './server-auth';
 import {
@@ -43,40 +40,6 @@ import {
     createCheckingServerHealthMap,
     createConnectedServerHealthStatus,
 } from './server-health';
-
-/**
- * Value-equality for two authentications, used to avoid pointlessly swapping
- * `serverConnection` to a fresh object on restore. The streaming-relevant
- * identity is `url`/`username`/`credential` (the token) plus `type`/`kind`; the
- * rest is descriptive. A changed `credential` is NOT equal, so a genuinely
- * refreshed token always swaps in (streaming never uses a stale one) — we only
- * collapse identity when nothing that matters changed, which is the common
- * "saved session still valid" restore. Keeping the same reference there stops a
- * new object from rotating every resolved artwork URL and remounting Home.
- */
-const isSameAuthentication = (
-    a: ServerAuthenticationResult | null,
-    b: ServerAuthenticationResult | null,
-): boolean => {
-    if (a === b) {
-        return true;
-    }
-    if (!a || !b) {
-        return false;
-    }
-    return (
-        a.url === b.url &&
-        a.username === b.username &&
-        a.credential === b.credential &&
-        a.type === b.type &&
-        a.kind === b.kind &&
-        a.title === b.title &&
-        a.details === b.details &&
-        a.userId === b.userId &&
-        a.isAdmin === b.isAdmin &&
-        a.serverVersion === b.serverVersion
-    );
-};
 
 /** True when the login form holds a plausibly-submittable target. Derived at
  *  call/render time from the auth store — no hook needed. */
@@ -88,6 +51,87 @@ export const canConnectWith = (state: {
     hasServerUrlTarget(state.serverUrl) &&
     state.username.trim().length > 0 &&
     state.password.length > 0;
+
+/** The session this run of the app has seen the server accept. */
+let verifiedCredential: null | string = null;
+
+/**
+ * Ask the server whether the session still holds. False when there is none
+ * afterwards.
+ *
+ * Only the server saying so ends a session. Not reaching it keeps the app going
+ * on what is on the phone, so flaky Wi-Fi never forces anyone to sign in again.
+ */
+export const verifyServerSession = async (): Promise<boolean> => {
+    const session = getAuthSession().serverConnection;
+    if (!session) {
+        return false;
+    }
+    const result = await checkAndroidServerConnection(session);
+    const current = getAuthSession().serverConnection;
+    if (current?.credential !== session.credential) {
+        // Signed out, or signed in again, while the server was thinking.
+        return current !== null;
+    }
+
+    setServerHealthByKey({ [getPersistedServerAuthKey(session)]: result });
+    if (result.status === ServerConnectionHealthStatus.UNAUTHORIZED) {
+        setServerConnection(null);
+        setAuthState({
+            message: 'Your saved session expired. Please reconnect.',
+            status: 'error',
+        });
+        await saveServerSession(null);
+        setOnboardingActive(true);
+        return false;
+    }
+
+    if (result.status === ServerConnectionHealthStatus.HEALTHY) {
+        verifiedCredential = session.credential;
+    } else if (result.status === ServerConnectionHealthStatus.UNREACHABLE) {
+        // Gone again since it was found, which says nothing about the session.
+        await findServer();
+    } else {
+        setAuthState({
+            message: 'Saved server session needs attention.',
+            status: 'error',
+        });
+    }
+
+    // What the server can do is read out of this app, so an update can change it
+    // for a session saved before. Swapped in only then: a new object here makes
+    // every cover on Home load again.
+    const { capabilities, details } = result.authentication;
+    if (details !== current.details) {
+        const updated = { ...current, capabilities, details };
+        setServerConnection(updated);
+        await saveServerSession(updated);
+    }
+    return true;
+};
+
+/**
+ * Load what comes from the server: at launch, and each time the app comes back
+ * online. The first time, the saved session is verified before it is used.
+ */
+export const openServerSession = async (): Promise<void> => {
+    const session = getAuthSession().serverConnection;
+    if (!session) {
+        return;
+    }
+    if (
+        !isOfflineNow() &&
+        session.credential !== verifiedCredential &&
+        !(await verifyServerSession())
+    ) {
+        return;
+    }
+    const connection = getAuthSession().serverConnection;
+    if (connection) {
+        void loadServerFavorites(connection);
+    }
+    await loadHomeForConnection(connection);
+};
 
 let restoreStarted = false;
 
@@ -103,124 +147,38 @@ export const restoreServersOnce = (): void => {
     restoreStarted = true;
 
     const restoreServers = async () => {
-        // Both are fast local reads, and both have to land BEFORE anything
-        // decides to touch the network: without the offline preference a
-        // forced-offline launch still fires a full boot's worth of requests,
-        // and without the endpoint profile the first request goes to whichever
-        // address happened to be saved rather than the one that works here.
-        await Promise.all([whenNetworkHydrated(), loadEndpointProfiles()]);
-
-        const persisted = await loadPersistedServerAuthsWithMeta();
-        const persistedAuth = persisted.authentication ?? null;
-
-        if (persisted.discardedCount > 0) {
-            setAuthState({
-                message:
-                    persistedAuth !== null
-                        ? `Ignored ${persisted.discardedCount} invalid saved server session.`
-                        : 'Saved server session was invalid. Please reconnect.',
-                status: 'error',
-            });
-        }
-
-        if (persisted.discardedCount > 0 || persisted.migratedLegacySingle) {
-            await savePersistedServerAuths(persistedAuth ? [persistedAuth] : []);
-        }
+        // Local and fast, and it has to land before anything decides to touch
+        // the network: without the offline preference a forced-offline launch
+        // still fires a full boot's worth of requests.
+        await whenNetworkHydrated();
 
         // No saved server → straight into the first-run onboarding flow.
         // `bootResolved` lifts the splash; `onboardingActive` mounts the
         // welcome → discover → connect → sync experience.
-        if (!persistedAuth) {
+        const session = await loadServerSession();
+        if (!session) {
             setOnboardingActive(true);
-            setBootResolved(true);
             return;
         }
 
-        void syncCatalogAuthMirror([persistedAuth]);
-
-        // Show the app immediately with the cached session (offline-first):
-        // lift the splash now and verify the session in the background.
-        setServerConnection(persistedAuth);
-        setServerHealthByKey(createCheckingServerHealthMap(persistedAuth));
+        setServerConnection(session);
+        setServerHealthByKey(createCheckingServerHealthMap(session));
         setBootResolved(true);
 
-        // WHICH address before WHETHER the session is valid. Health-checking
-        // the saved address first would report a perfectly good server as
-        // unreachable whenever the device has moved networks since the last
-        // launch — the exact case dual addresses exist to handle — and would do
-        // it slowly, since the wrong address times out rather than refusing.
-        await refreshActiveEndpoint({ force: true });
-
-        // Offline: there is nothing to verify against, and the saved session is
-        // the right thing to keep. This used to run the check anyway and then
-        // paint "Saved server session needs attention" over a launch whose only
-        // problem was being in a tunnel.
-        if (isOfflineNow()) {
-            void loadHomeForConnection(getAuthSession().serverConnection);
-            return;
-        }
-
-        // Re-read: endpoint selection may have moved the connection onto the
-        // server's other address, and health-checking the one we just left
-        // would undo it.
-        const activeAuth = getAuthSession().serverConnection ?? persistedAuth;
-        const serverHealth = await checkAndroidServerConnection(activeAuth);
-
-        const isAuthorized = serverHealth.authentication !== null;
-        const healthStatus =
-            serverHealth.statuses[getPersistedServerAuthKey(activeAuth)]?.status;
-
-        // A genuinely expired/revoked session (401) is the one case where we
-        // must NOT keep the user on a home page backed by dead credentials —
-        // drop the connection and route into onboarding to reconnect. A mere
-        // network blip (UNREACHABLE) keeps the cached session so offline use
-        // and flaky Wi-Fi don't force a needless re-login.
-        if (!isAuthorized) {
-            setServerConnection(null);
-            setServerHealthByKey(serverHealth.statuses);
-            setAuthState({
-                message: 'Your saved session expired. Please reconnect.',
-                status: 'error',
-            });
-            await savePersistedServerAuths([]);
-            setOnboardingActive(true);
-            return;
-        }
-
-        // Reuse the reference we set from disk (line above) when the health
-        // check came back value-equal — a brand-new object here rotates every
-        // resolved artwork token and remounts the whole Home page (the
-        // cold-boot "deload then reload" flash). Only a genuinely changed
-        // credential swaps in.
-        const nextConnection = isSameAuthentication(activeAuth, serverHealth.authentication)
-            ? activeAuth
-            : serverHealth.authentication;
-        setServerConnection(nextConnection);
-        setServerHealthByKey(serverHealth.statuses);
-
-        // An unreachable server is now a NETWORK fact, reported as one — the
-        // app drops into offline mode and says so in the status chip. It is not
-        // an auth error, and dressing it up as "your saved session needs
-        // attention" sent people to re-login over a dropped Wi-Fi.
-        if (healthStatus === ServerConnectionHealthStatus.UNREACHABLE) {
-            setServerReachability('unreachable');
-        } else if (healthStatus !== ServerConnectionHealthStatus.HEALTHY) {
-            setAuthState({
-                message: `Saved server session needs attention.`,
-                status: 'error',
-            });
-        }
-
-        await savePersistedServerAuths(
-            serverHealth.authentication ? [serverHealth.authentication] : [],
-        );
-        void loadHomeForConnection(serverHealth.authentication);
+        // Where the server is comes before anything asks it something: the
+        // saved address is the wrong one whenever the phone has moved networks
+        // since the last launch, and it times out rather than refusing.
+        await mirrorServerSession(session);
+        await findServer();
+        await openServerSession();
     };
 
-    void restoreServers().finally(() => {
+    void restoreServers()
+        .catch((error: unknown) => {
+            androidLog.error('[session] restore failed', { error });
+        })
         // Whatever happens, never leave the user stuck behind the splash.
-        setBootResolved(true);
-    });
+        .finally(() => setBootResolved(true));
 };
 
 export const connectServer = async (): Promise<void> => {
@@ -261,7 +219,7 @@ export const connectServer = async (): Promise<void> => {
  * just asked this device to forget.
  */
 const retireCredential = (authentication: ServerAuthenticationResult): void => {
-    void revokeSamoCredential(getFetch(), authentication);
+    void revokeSamoCredential(samoFetch, authentication);
 };
 
 /** Shared completion path for password login and approved device pairing. */
@@ -273,40 +231,40 @@ export const acceptServerAuthentication = async (
     // already knows. Without it, the first login after a server starts
     // issuing identities would re-key the connection and strand the
     // catalog mirror, downloads and progress already on disk.
-    const previousConnection = await loadPersistedServerAuth();
+    const previousConnection = getAuthSession().serverConnection ?? (await loadServerSession());
     const nextConnection = reconcileServerAuthentication(authentication, previousConnection);
     const nextConnectionKey = getPersistedServerAuthKey(nextConnection);
 
+    verifiedCredential = nextConnection.credential;
+    await rememberSignInAddress(nextConnection);
+    await saveServerSession(nextConnection);
     setServerConnection(nextConnection);
     setServerHealthByKey((current) => ({
         ...current,
         [nextConnectionKey]: createConnectedServerHealthStatus(nextConnection),
     }));
-    // A successful login is proof of reachability — record it so the app
-    // doesn't sit in offline mode until the next probe round, and file the
-    // address that worked into its local/remote slot so network settings
-    // opens pre-filled rather than empty.
+    // A successful login is proof of reachability. Looking for the server again
+    // also finds out which of its addresses this was.
     setServerReachability('reachable');
-    await ensureEndpointProfileForConnection(nextConnection);
+    void findServer();
     closeMediaDetail();
     setPassword('');
     setServerUrl(DEFAULT_SERVER_URL);
     setUsername('');
     setSearchState({ status: 'idle' });
     setActiveUtilityScreen('initial-sync');
-    await savePersistedServerAuths([nextConnection]);
     // Signing in over a live session (Add Server while connected, or the same
     // server again) replaces its token here, the same way disconnecting drops
     // one, so it is retired the same way.
     if (previousConnection && previousConnection.credential !== nextConnection.credential) {
         retireCredential(previousConnection);
     }
+    void loadServerFavorites(nextConnection);
     await loadHomeForConnection(nextConnection);
 
     // Kick off the on-device library mirror for the just-added source.
-    // The Kotlin engine runs it (savePersistedServerAuths above already
-    // pushed the auth mirror it reads); progress streams into the
-    // Settings "Local library" panel and the post-sync bridge warms
+    // The Kotlin engine runs it, on the session saved above; progress streams
+    // into the Settings "Local library" panel and the post-sync bridge warms
     // the cover-art cache when it finishes.
     void triggerCatalogSyncNow();
 };
@@ -339,7 +297,7 @@ export const disconnectServer = async (
     closeMediaDetail();
     setSearchState({ status: 'idle' });
     setAuthState({ status: 'idle' });
-    await savePersistedServerAuths([]);
+    await saveServerSession(null);
     await loadHomeForConnection(null);
     // No server left → bring the user back into the onboarding flow to
     // connect another rather than stranding them on an empty home.

@@ -23,7 +23,9 @@ import {
     tuneSamoRadio,
 } from '../services/samo-radio';
 import { useAuthSessionSelector } from '../state/auth-session';
+import { useNetworkSelector } from '../state/network-state';
 import { patchSamoRadioDeviceState } from '../state/samo-radio';
+import { describeError } from '../utils/error-message';
 
 /**
  * samo-radio as a remote control: one device's state and every command the
@@ -180,9 +182,7 @@ export const useSamoRadioDevice = (device: SamoRadioDevice) => {
             } catch (commandError) {
                 if (mountedRef.current) {
                     setError(
-                        commandError instanceof Error
-                            ? commandError.message
-                            : 'samo-radio did not respond.',
+                        describeError(commandError, 'samo-radio did not respond.'),
                     );
                 }
             } finally {
@@ -298,7 +298,7 @@ export const useSamoRadioDevice = (device: SamoRadioDevice) => {
         } catch (keepError) {
             if (mountedRef.current) {
                 setKeepFeedback(
-                    keepError instanceof Error ? keepError.message : 'Could not keep this track.',
+                    describeError(keepError, 'Could not keep this track.'),
                 );
             }
         } finally {
@@ -376,17 +376,17 @@ export const useSamoRadioDevice = (device: SamoRadioDevice) => {
 };
 
 /**
- * Poll the server's devices and stations while `enabled` and the app is in
- * the foreground.
+ * Poll the server's devices and stations while `enabled`, the app is in the
+ * foreground and there is a server to ask.
  *
- * Neither is safe to assume. A radio surface can stay mounted while nobody is
- * looking at it, so a bare interval keeps hitting the server from a page
- * nobody can see. And a media app spends most of its life with the screen off,
- * where a 5-second network poll is a battery leak buying a readout nobody can
- * see.
+ * None of it is safe to assume. A radio surface can stay mounted while nobody
+ * is looking at it, and a media app spends most of its life with the screen
+ * off, where a 5-second network poll is a battery leak buying a readout nobody
+ * can see.
  */
 export const useSamoRadioPolling = (enabled: boolean): void => {
     const [isForeground, setIsForeground] = useState(() => AppState.currentState === 'active');
+    const isOffline = useNetworkSelector((network) => network.isOffline);
 
     useEffect(() => {
         const subscription = AppState.addEventListener('change', (next: AppStateStatus) =>
@@ -395,23 +395,27 @@ export const useSamoRadioPolling = (enabled: boolean): void => {
         return () => subscription.remove();
     }, []);
 
-    const isPolling = enabled && isForeground;
+    const isPolling = enabled && isForeground && !isOffline;
 
     useEffect(() => {
         if (!isPolling) {
             return;
         }
         const controller = new AbortController();
-        // Refresh on the way in as well as on the tick, so returning shows
-        // current state immediately instead of up to 5s stale.
-        void refreshSamoRadioDevices(controller.signal);
+        let next: ReturnType<typeof setTimeout> | undefined;
+        // The next one waits for this one to be answered: on a slow line they
+        // would pile up otherwise.
+        const poll = async () => {
+            await refreshSamoRadioDevices(controller.signal);
+            if (!controller.signal.aborted) {
+                next = setTimeout(() => void poll(), POLL_INTERVAL_MS);
+            }
+        };
+        void poll();
         void refreshSamoRadioStations(controller.signal);
-        const interval = setInterval(() => {
-            void refreshSamoRadioDevices(controller.signal);
-        }, POLL_INTERVAL_MS);
         return () => {
             controller.abort();
-            clearInterval(interval);
+            clearTimeout(next);
         };
     }, [isPolling]);
 };

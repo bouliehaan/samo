@@ -12,10 +12,11 @@ import {
 // Glue between the Kotlin sync engine and the JS world. One install per app
 // lifetime (App.tsx effect): forwards SamoCatalogSyncState device events into
 // the sync-state store for the Settings panel, reconciles that store against
-// the table on launch and on every foreground, and fans out a "source finished
-// syncing" callback that post-sync hooks (artwork prefetch, Home re-derive)
-// subscribe to — so those behaviors live in ONE place instead of trailing every
-// caller that used to await the old JS sync engine.
+// the table on launch, on every foreground and at the end of every run, and
+// fans out a "this source's mirror changed" callback that post-sync hooks
+// (artwork prefetch, Home re-derive) subscribe to — so those behaviors live in
+// ONE place instead of trailing every caller that used to await the old JS
+// sync engine.
 
 type SyncCompletedListener = (sourceId: string) => void;
 
@@ -23,7 +24,7 @@ const completedListeners = new Set<SyncCompletedListener>();
 let installed = false;
 
 /*
- * THE COMPLETION WATERMARK.
+ * THE CHANGE WATERMARK.
  *
  * The device event is a BEST-EFFORT notification, not the record of a sync. It
  * is emitted only while a React instance is alive to receive it
@@ -36,20 +37,17 @@ let installed = false;
  * like it covered this, but it only fed the Settings panel — it never reached
  * these listeners.
  *
- * Kotlin already writes the durable version of the fact into
- * `catalog_sync_state`. This watermark reads it. Persisting the last COMPLETION
- * we have already acted on turns "did a sync finish?" into a question that
- * survives process death, so a run that completed while the app was not running
- * is picked up on the next launch instead of being lost.
- *
- * Keyed on the ATTEMPT stamp rather than `lastSyncedAt`, deliberately: an
- * errored run may still have committed plenty (items land per-variant) and the
- * live path has always fanned out for both terminal states. `markSyncFailed`
- * leaves `lastSyncedAt` at its prior value and only advances `lastAttemptAt`,
- * so the attempt stamp is the one that moves for both — and on a terminal row
- * it IS the completion time.
+ * Kotlin writes the durable version of the fact into `catalog_sync_state`:
+ * `changedAt`, stamped at the end of any run that changed what the mirror
+ * holds, errored runs included. Persisting the last stamp we have already
+ * acted on turns "did the library change?" into a question that survives
+ * process death, so a run that completed while the app was not running is
+ * picked up on the next launch instead of being lost — and a run that changed
+ * nothing, which is nearly every run, re-derives nothing. (Keyed on the attempt
+ * stamp, every sync re-derived Home and Library from an unchanged mirror, and a
+ * sync now starts every time the app comes back to the front.)
  */
-const WATERMARK_STORAGE_KEY = 'samo.catalog.sync.derived-watermark.v1';
+const WATERMARK_STORAGE_KEY = 'samo.catalog.sync.change-watermark.v1';
 
 type WatermarkMap = Record<string, number>;
 
@@ -79,15 +77,14 @@ const persistWatermark = (): void => {
     void fsSetItem(WATERMARK_STORAGE_KEY, JSON.stringify(watermark)).catch(() => undefined);
 };
 
-/** The completion instant of a TERMINAL sync row, or 0 while a run is still in
- *  flight. `markSyncStarted` and `setSyncProgress` stamp `lastAttemptAt` too,
- *  and deriving Home from a half-written mirror is the cold-boot
+/** When this source's mirror last changed, or 0 while a run is still in
+ *  flight: deriving Home from a half-written mirror is the cold-boot
  *  deload-then-reload flash this app has already paid for once. */
-const terminalCompletionStamp = (state: CatalogSyncState): number => {
+const changeStamp = (state: CatalogSyncState): number => {
     if (state.status !== 'synced' && state.status !== 'error') {
         return 0;
     }
-    return Math.max(state.lastAttemptAt ?? 0, state.lastSyncedAt ?? 0);
+    return state.changedAt ?? 0;
 };
 
 const fanOut = (sourceId: string): void => {
@@ -120,19 +117,17 @@ export const subscribeCatalogSyncCompleted = (
 };
 
 /**
- * Re-read the sync table and fan out for any source whose completion has not
- * been acted on yet.
- *
- * This is the DURABLE path, and it is what makes a background sync visible.
- * Called on launch and on every foreground, it CONVERGES with the live event
- * path rather than duplicating it: whichever notices a given run first advances
- * the watermark, and the other then finds nothing to do.
+ * Re-read the sync table and fan out for any source whose mirror changed since
+ * that was last acted on. The one path: on launch and on every foreground it is
+ * what makes a background sync visible, and at the end of a run in front it
+ * answers the live event. Whichever call sees a change first advances the
+ * watermark, and any other then finds nothing to do.
  */
 export const reconcileCatalogSyncCompletion = async (): Promise<void> => {
     await loadWatermark();
     const states = await refreshCatalogSyncStateFromDb();
     for (const state of states) {
-        const stamp = terminalCompletionStamp(state);
+        const stamp = changeStamp(state);
         if (stamp > 0 && watermark[state.sourceId] !== stamp) {
             advanceWatermark(state.sourceId, stamp);
             fanOut(state.sourceId);
@@ -157,32 +152,13 @@ export const installCatalogSyncEventBridge = (): (() => void) => {
         'SamoCatalogSyncState',
         (event: NativeCatalogSyncEvent) => {
             applyNativeCatalogSyncEvent(event);
-            // BOTH terminal states fan out: an errored run may still have
+            // BOTH terminal states count: an errored run may still have
             // committed plenty (items land per-variant), and the mirror-backed
             // surfaces should render whatever exists rather than wait for a
-            // perfect pass.
+            // perfect pass. The table says whether the run changed anything;
+            // its rows are visible to the next bridge read at once.
             if (event.status === 'synced' || event.status === 'error') {
-                // Kotlin owns the DB end-to-end now: the reader is a single
-                // long-lived native connection under WAL, so there are no JS
-                // SQLite connections to recycle and no cross-engine POSIX-lock
-                // choreography to run. The freshly-committed rows are visible
-                // to the next bridge read immediately — just fan out.
-                fanOut(event.sourceId);
-                // The event itself carries no timestamp, so claim the watermark
-                // from the table the same way the durable path reads it. Without
-                // this the next foreground would see an un-acted-on completion
-                // and derive the whole thing a second time.
-                void loadWatermark()
-                    .then(() => refreshCatalogSyncStateFromDb())
-                    .then((states) => {
-                        const state = states.find(
-                            (candidate) => candidate.sourceId === event.sourceId,
-                        );
-                        if (state) {
-                            advanceWatermark(state.sourceId, terminalCompletionStamp(state));
-                        }
-                    })
-                    .catch(() => undefined);
+                void reconcileCatalogSyncCompletion().catch(() => undefined);
             }
         },
     );

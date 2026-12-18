@@ -117,20 +117,33 @@ internal class SamoPlaybackRecovery(
     private var fastReconnectAttempts = 0
     private var pendingRetry: Runnable? = null
     private var authRefreshInFlight = false
-    private var authRetryUsedForMediaItem: MediaItem? = null
+
+    /**
+     * The item a fresh token was already tried for, by media id: the item
+     * object itself is replaced by every retry and artwork update, so a check
+     * by object never matched, and a stream the server keeps refusing was
+     * retried without end.
+     */
+    private var authRetryUsedForMediaId: String? = null
+
+    /**
+     * Moves on with every play, pause and stop: a token mint or a retry that
+     * was started before one of those is dropped when it comes back.
+     */
+    private var generation = 0
 
     /** True when the engine asked us to park because the network is gone. */
     private var parkedWaitingForNetwork = false
 
-    private val networkListener: () -> Unit = {
-        mainHandler.post { if (parkedWaitingForNetwork) retryParked() }
+    private val serverListener: (Boolean) -> Unit = { answered ->
+        if (answered) mainHandler.post { if (parkedWaitingForNetwork) retryParked() }
     }
 
     /** Tracks the player ExoPlayer instance for the network-monitor wake-up. */
     private var pendingPlayerRef: ExoPlayer? = null
 
     init {
-        SamoServerAddress.addListener(networkListener)
+        SamoServerAddress.addListener(serverListener)
     }
 
     // ---------------- Waiting for bytes ----------------
@@ -149,6 +162,11 @@ internal class SamoPlaybackRecovery(
     /** Called on every change of the player's state or current item. */
     fun onPlayerState(player: ExoPlayer) {
         pendingPlayerRef = player
+        // Played while parked (the notification, a headset): try now, not at
+        // the next look, which no longer comes while paused.
+        if (parkedWaitingForNetwork && player.playWhenReady && pendingRetry == null) {
+            retryParked()
+        }
         val now = SystemClock.elapsedRealtime()
         val itemId = player.currentMediaItem?.mediaId
         if (itemId != bufferingItemId) {
@@ -302,7 +320,7 @@ internal class SamoPlaybackRecovery(
     fun onPlaybackHealthy() {
         fastReconnectAttempts = 0
         passedOver = 0
-        authRetryUsedForMediaItem = null
+        authRetryUsedForMediaId = null
         if (parkedWaitingForNetwork) {
             // Player started playing without going through our retry path —
             // a JS-initiated play() probably re-prepared the item. Drop the
@@ -313,6 +331,7 @@ internal class SamoPlaybackRecovery(
 
     fun cancelPendingRetry() {
         dropPendingRetry()
+        generation += 1
         fastReconnectAttempts = 0
         // A user-driven action (play, resume, stop) is asking us to drop any
         // parked state. The network-restored listener will be a no-op until
@@ -328,7 +347,7 @@ internal class SamoPlaybackRecovery(
     fun release() {
         cancelPendingRetry()
         mainHandler.removeCallbacks(bufferingCheck)
-        SamoServerAddress.removeListener(networkListener)
+        SamoServerAddress.removeListener(serverListener)
         pendingPlayerRef = null
     }
 
@@ -336,7 +355,7 @@ internal class SamoPlaybackRecovery(
         resolvedPlayer: ExoPlayer,
         item: MediaItem,
     ): Boolean {
-        if (authRetryUsedForMediaItem === item) {
+        if (authRetryUsedForMediaId == item.mediaId) {
             // We already minted a fresh token for this item once and it STILL
             // came back 401. The bearer is dead — surface to JS instead of
             // hammering the auth endpoint.
@@ -360,10 +379,13 @@ internal class SamoPlaybackRecovery(
 
         authRefreshInFlight = true
         host.applyRecoveryMode(Mode.Recovering)
+        val started = generation
         SamoNativeStreamUrl.refreshUrlAuthAsync(context, sourceUrl, claim) { result ->
             mainHandler.post {
                 authRefreshInFlight = false
-                if (host.currentMediaItem !== item) {
+                // The item as it is now: an artwork update may have replaced it.
+                val current = host.currentMediaItem
+                if (started != generation || current?.mediaId != item.mediaId) {
                     // Source switched out from under us while we were minting;
                     // discard, the new prepare path owns it.
                     return@post
@@ -375,8 +397,8 @@ internal class SamoPlaybackRecovery(
                             parkRecovery(Mode.Error)
                             return@post
                         }
-                        authRetryUsedForMediaItem = item
-                        val refreshedItem = item.buildUpon()
+                        authRetryUsedForMediaId = item.mediaId
+                        val refreshedItem = current.buildUpon()
                             .setUri(Uri.parse(newUrl))
                             .build()
                         host.currentMediaItem = refreshedItem
@@ -471,8 +493,10 @@ internal class SamoPlaybackRecovery(
 
         host.applyRecoveryMode(Mode.Recovering)
         retryLater(delayMs) {
-            if (host.currentMediaItem === item) {
-                prepareFromSavedPosition(resolvedPlayer, item, savedPositionMs)
+            // The item as it is now: an artwork update may have replaced it.
+            val current = host.currentMediaItem
+            if (current?.mediaId == item.mediaId) {
+                prepareFromSavedPosition(resolvedPlayer, current, savedPositionMs)
             }
         }
         return true
@@ -501,8 +525,13 @@ internal class SamoPlaybackRecovery(
 
     private fun retryParked() {
         val player = pendingPlayerRef ?: return
-        // Paused while parked: it goes on when the user says so, not by itself.
-        if (!player.playWhenReady || !SamoNetworkMonitor.isOnline(context)) {
+        // Paused while parked: it goes on when the user says so, not by itself
+        // (onPlayerState sees the play), and nothing is looked at meanwhile.
+        if (!player.playWhenReady) {
+            dropPendingRetry()
+            return
+        }
+        if (!SamoNetworkMonitor.isOnline(context)) {
             retryLater(PARKED_RETRY_MS, ::retryParked)
             return
         }

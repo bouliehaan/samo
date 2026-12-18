@@ -4,12 +4,9 @@ import { deriveIsOffline, type NetworkFacts } from './offline-policy';
 
 const facts = (overrides: Partial<NetworkFacts> = {}): NetworkFacts => ({
     activeEndpointOrigin: 'local',
-    hydrated: true,
     isDeviceOnline: true,
     offlinePreference: 'auto',
     serverReachability: 'reachable',
-    ssid: 'Home',
-    transport: 'wifi',
     ...overrides,
 });
 

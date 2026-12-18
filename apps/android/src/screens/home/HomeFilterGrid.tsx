@@ -127,7 +127,6 @@ const chunkHomeGridRows = (items: AndroidRecentContentSourceItem[]): HomeGridRow
 
 export const HomeFilterGrid = memo(
     ({
-        ListFooterComponent,
         ListHeaderComponent,
         items,
         onPrefetchItem,
@@ -138,7 +137,6 @@ export const HomeFilterGrid = memo(
         serverConnection,
         variant,
     }: {
-        ListFooterComponent?: ReactElement | null;
         ListHeaderComponent?: ReactElement | null;
         items: AndroidRecentContentSourceItem[];
         onPrefetchItem?: (item: AndroidRecentContentSourceItem) => void;
@@ -205,7 +203,6 @@ export const HomeFilterGrid = memo(
 
         const list = (
             <ReanimatedFlashList
-                ListFooterComponent={ListFooterComponent}
                 ListHeaderComponent={ListHeaderComponent}
                 contentContainerStyle={[styles.homeListContent, { paddingBottom: bottomInset }]}
                 data={rows}

@@ -19,6 +19,7 @@ import { getTvGridFocusId, TvGrid, TvShelf, TvTopFade } from './TvCollections';
 import { TvFocusScope, TvTextInput } from './TvControls';
 import { didTvFocusArriveUp } from './tv-focus';
 import { TV_LIST_PROPS, tvStyles as s } from './tv-styles';
+import { describeError } from '../utils/error-message';
 
 const SEARCH_RESULTS = { marginTop: 22 } as const;
 
@@ -52,7 +53,7 @@ export function TvCollectionPage({
                     setState({
                         status: 'error',
                         message:
-                            error instanceof Error ? error.message : 'Could not load your library.',
+                            describeError(error, 'Could not load your library.'),
                     });
             },
         );

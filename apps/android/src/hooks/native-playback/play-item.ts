@@ -5,7 +5,6 @@ import {
     getAndroidAudioDeviceInfo,
     isAndroidNativePlaybackAvailable,
     playAndroidAudio,
-    seekAndroidAudio,
     shouldMirrorPlaybackQueueToNative,
 } from '../../services/audio-playback';
 import { getPlaybackQueue, setPlaybackQueue } from '../../state/playback-queue-store';
@@ -13,11 +12,15 @@ import { getAndroidPlaybackState, setAndroidPlaybackState } from '../../state/pl
 import { setAppSessionIsShuffled } from '../../state/app-session';
 import { getNetworkSnapshot, isOfflineNow } from '../../state/network-state';
 import { buildPlaybackProgressContextFromPlayable } from '../../utils/playback-progress-math';
-import { resolveLocalPlayback } from '../../utils/offline-playback';
+import { findLocalPlaybackUri } from '../../utils/offline-playback';
 import {
     getResumePositionSeconds,
+    LOCAL_RESUME_REFRESH_TIMEOUT_MS,
     mergePreparedQueueItem,
-    refreshPlayableResumeFromServerBounded,
+    rebaseAudiobookItemToFile,
+    refreshPlayableResumeFromServer,
+    RESUME_REFRESH_TIMEOUT_MS,
+    withoutResumePosition,
     withResumePosition,
 } from '../../utils/playback-resume';
 import {
@@ -28,8 +31,8 @@ import {
 } from '../../utils/playback-time';
 import { preparePlaybackItemForNative } from '../../utils/samo-artwork-url';
 import { shouldServerSeekAudiobookMp3 } from '../../utils/samo-audiobook-playback';
-import { streamUrlHasEmbeddedResume } from '../../utils/stream-resume-url';
 import { type AndroidPlayItemOptions, type NativePlaybackContext } from './context';
+import { describeError } from '../../utils/error-message';
 
 /**
  * The cue shown on the optimistic mini-player during the start-up window
@@ -51,14 +54,14 @@ const getPlaybackStartMessage = (item: MobilePlayableAudio): string | undefined 
 
 export const playQueuedItem = async (
     ctx: NativePlaybackContext,
-    item: MobilePlayableAudio,
-    queueItems: MobilePlayableAudio[] = [item],
+    requestedItem: MobilePlayableAudio,
+    queueItems: MobilePlayableAudio[] = [requestedItem],
     queueIndex?: number,
     playOptions?: AndroidPlayItemOptions,
 ): Promise<void> => {
     if (!isAndroidNativePlaybackAvailable()) {
         setAndroidPlaybackState({
-            item,
+            item: requestedItem,
             message: 'Native Android audio engine is not available in this build.',
             sessionId: 'unavailable',
             status: 'error',
@@ -66,19 +69,20 @@ export const playQueuedItem = async (
         return;
     }
 
-    const playableQueueItems = queueItems.length > 0 ? queueItems : [item];
+    const playableQueueItems = queueItems.length > 0 ? queueItems : [requestedItem];
     const requestedQueueIndex =
         queueIndex ??
         Math.max(
             0,
-            playableQueueItems.findIndex((candidate) => candidate.id === item.id),
+            playableQueueItems.findIndex((candidate) => candidate.id === requestedItem.id),
         );
     const nextQueueIndex = Math.min(
         Math.max(0, requestedQueueIndex),
         Math.max(0, playableQueueItems.length - 1),
     );
+    // Start positions count from the start of the item's file from here on.
+    const item = rebaseAudiobookItemToFile(requestedItem, playableQueueItems[nextQueueIndex]);
     const playbackState = getAndroidPlaybackState();
-    const explicitBookStart = playOptions?.bookStartSeconds;
     const skipResumeRefresh = playOptions?.skipResumeRefresh === true;
 
     // ── Synchronous commit phase — NO awaits above the loading write. ──
@@ -105,12 +109,8 @@ export const playQueuedItem = async (
     const itemInitialPosition =
         item.source === 'music' ? undefined : item.initialPositionSeconds;
     const provisionalResumeSeconds =
-        explicitBookStart !== undefined
-            ? 0
-            : (itemInitialPosition ??
-              (skipResumeRefresh
-                  ? 0
-                  : (getResumePositionSeconds(item, playbackState) ?? 0)));
+        itemInitialPosition ??
+        (skipResumeRefresh ? 0 : (getResumePositionSeconds(item, playbackState) ?? 0));
     const provisionalPositionMs =
         provisionalResumeSeconds > 0 ? provisionalResumeSeconds * 1000 : 0;
 
@@ -173,8 +173,6 @@ export const playQueuedItem = async (
     }
     ctx.playbackSnapshotRef.current = { item, sessionId: session.id };
     ctx.pendingItemSessionRef.current = session.id;
-    ctx.playbackRecoveryAttemptRef.current = 0;
-    ctx.playbackStartedAtRef.current = Date.now();
     setAndroidPlaybackState({
         durationMs: getPlaybackItemDurationMs(item),
         item,
@@ -208,39 +206,42 @@ export const playQueuedItem = async (
         ctx.playbackSnapshotRef.current?.sessionId === session.id;
 
     // ── Async phase — every await is followed by a session check. ──
-    const baseItem =
-        explicitBookStart !== undefined && item.source === 'audiobook'
-            ? item
-            : skipResumeRefresh
-              ? item
-              : item.source === 'podcast' || item.source === 'audiobook'
-                ? await refreshPlayableResumeFromServerBounded(
-                      item,
-                      ctx.serverConnectionsRef.current,
-                  )
-                : item;
+    // A file on the phone plays from the phone, and the player seeks in it.
+    const localUri = ctx.castConnectedRef.current ? null : await findLocalPlaybackUri(item);
     if (!isCommittedPlaybackSession()) return;
-    const resumeSeconds =
-        explicitBookStart !== undefined
+    const baseItem =
+        !skipResumeRefresh && (item.source === 'podcast' || item.source === 'audiobook')
+            ? await refreshPlayableResumeFromServer(
+                  item,
+                  ctx.serverConnectionsRef.current,
+                  localUri === null ? RESUME_REFRESH_TIMEOUT_MS : LOCAL_RESUME_REFRESH_TIMEOUT_MS,
+              )
+            : item;
+    if (!isCommittedPlaybackSession()) return;
+    // Seconds from the start of the item's file.
+    const resumeSeconds = skipResumeRefresh
+        ? item.source === 'music'
             ? 0
-            : skipResumeRefresh
-              ? (item.source === 'music' ? 0 : (item.initialPositionSeconds ?? 0))
-              : (getResumePositionSeconds(baseItem, playbackState) ?? 0);
-    // For an MP3 audiobook, open the stream PRE-POSITIONED at the resume second
-    // via the server's frame-accurate seek instead of a native seek. ExoPlayer's
-    // Xing seek lands tens of seconds off on a long VBR file, and a deep native
-    // seek can stall the load for minutes; opening the byte-positioned stream is
-    // instant and exact. progressOffsetSeconds becomes the book-time at the
-    // stream's start and there is no native seek (initialPositionMs = 0).
+            : (item.initialPositionSeconds ?? 0)
+        : (getResumePositionSeconds(baseItem, playbackState) ?? 0);
+    // An MP3 audiobook streamed from the server opens PRE-POSITIONED at the
+    // resume second, by the server's frame-accurate seek, instead of a seek in
+    // the player: on a long VBR file ExoPlayer's Xing seek lands tens of seconds
+    // off, and a deep seek in a stream can stall the load for minutes.
+    // progressOffsetSeconds becomes the book time at the stream's start, and
+    // the player starts at its 0.
     const prePositionResume =
-        resumeSeconds > 0 &&
-        explicitBookStart === undefined &&
-        shouldServerSeekAudiobookMp3(baseItem);
+        resumeSeconds > 0 && localUri === null && shouldServerSeekAudiobookMp3(baseItem);
     const itemToPlay = prePositionResume
-        ? { ...baseItem, initialPositionSeconds: undefined, progressOffsetSeconds: resumeSeconds }
-        : withResumePosition(baseItem, resumeSeconds);
-    const initialPositionMs =
-        prePositionResume || !resumeSeconds || resumeSeconds <= 0 ? 0 : resumeSeconds * 1000;
+        ? {
+              ...baseItem,
+              initialPositionSeconds: undefined,
+              progressOffsetSeconds: (baseItem.progressOffsetSeconds ?? 0) + resumeSeconds,
+          }
+        : resumeSeconds > 0
+          ? withResumePosition(baseItem, resumeSeconds)
+          : withoutResumePosition(baseItem);
+    const initialPositionMs = prePositionResume ? 0 : resumeSeconds * 1000;
     ctx.progressContextRef.current = buildPlaybackProgressContextFromPlayable(
         itemToPlay,
         ctx.serverConnectionsRef.current,
@@ -249,7 +250,7 @@ export const playQueuedItem = async (
     const nativeItem = await preparePlaybackItemForNative(
         itemToPlay,
         ctx.serverConnectionsRef.current,
-        { casting: ctx.castConnectedRef.current },
+        { casting: ctx.castConnectedRef.current, local: localUri !== null },
     );
     if (!isCommittedPlaybackSession()) return;
     const currentQueueItem = playableQueueItems[nextQueueIndex];
@@ -314,10 +315,8 @@ export const playQueuedItem = async (
         const isCurrentPlaybackSession = () =>
             ctx.playbackSnapshotRef.current?.sessionId === session.id;
         const deviceInfoPromise = getAndroidAudioDeviceInfo().catch(() => undefined);
-        const playable = ctx.castConnectedRef.current
-            ? nativeItem
-            : await resolveLocalPlayback(nativeItem);
-        if (!isCurrentPlaybackSession()) return;
+        const playable =
+            localUri !== null ? { ...nativeItem, httpHeaders: undefined, url: localUri } : nativeItem;
 
         // Radio and books cannot play without the server: say so now. Songs and
         // episodes go to native even then. It may hold one it streamed earlier;
@@ -343,7 +342,8 @@ export const playQueuedItem = async (
             return;
         }
 
-        let event = await playAndroidAudio(
+        // The player starts at the item's start position itself.
+        const event = await playAndroidAudio(
             playable,
             session.id,
             nativeItem,
@@ -351,17 +351,6 @@ export const playQueuedItem = async (
             ctx.serverConnectionsRef.current,
         );
         if (!isCurrentPlaybackSession()) return;
-
-        const embeddedStreamResume =
-            streamUrlHasEmbeddedResume(nativeItem.url) &&
-            (nativeItem.progressOffsetSeconds ?? 0) > 0;
-        const shouldSeekAfterPlay =
-            initialPositionMs > 0 &&
-            !(embeddedStreamResume && !itemToPlay.initialPositionSeconds);
-        if (shouldSeekAfterPlay) {
-            event = await seekAndroidAudio(initialPositionMs);
-            if (!isCurrentPlaybackSession()) return;
-        }
 
         const deviceInfo = await deviceInfoPromise;
         if (!isCurrentPlaybackSession()) return;
@@ -427,7 +416,7 @@ export const playQueuedItem = async (
         setAndroidPlaybackState({
             durationMs: getPlaybackItemDurationMs(nativeItem),
             item: nativeItem,
-            message: error instanceof Error ? error.message : 'Playback failed',
+            message: describeError(error, 'Playback failed'),
             positionMs: initialPositionMs,
             sessionId: session.id,
             status: 'error',

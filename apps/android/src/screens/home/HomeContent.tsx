@@ -6,7 +6,6 @@ import { GestureDetector } from 'react-native-gesture-handler';
 import Reanimated from 'react-native-reanimated';
 
 import { HomeSkeletonPage, HomeSkeletonRow } from '../../components/Skeleton';
-import { WarningList } from '../../components/WarningList';
 import { useScrollContentBottomInset } from '../../hooks/use-scroll-content-bottom-inset';
 import { useStableCallback } from '../../hooks/use-stable-callback';
 import { useTransitioningMount } from '../../hooks/use-transitioning-mount';
@@ -232,7 +231,6 @@ export const HomeContent = ({
                             : 'No server-backed Home content returned.'}
                     </Text>
                 </View>
-                <WarningList errors={homeContentState.content.errors} title="Server warnings" />
             </>,
         );
     }
@@ -268,10 +266,6 @@ export const HomeContent = ({
             </ScrollView>
         ) : null;
 
-    const warnings = (
-        <WarningList errors={homeContentState.content.errors} title="Server warnings" />
-    );
-
     // Grid filters (podcasts/audiobooks) render the whole scene as a virtualized
     // FlashList with the pills as its header, so only on-screen tiles mount.
     if (
@@ -280,7 +274,6 @@ export const HomeContent = ({
     ) {
         return (
             <HomeFilterGrid
-                ListFooterComponent={warnings}
                 ListHeaderComponent={pillsRow}
                 renderScrollComponent={searchPullRenderScrollComponent}
                 scrollProps={searchPullScrollProps}
@@ -302,7 +295,6 @@ export const HomeContent = ({
                         No {deferredFilter === 'all' ? '' : deferredFilter + ' '}content loaded yet.
                     </Text>
                 </View>
-                {warnings}
             </>,
         );
     }
@@ -319,7 +311,6 @@ export const HomeContent = ({
     // view back when the pan lived here.)
     return (
         <ReanimatedFlashList
-            ListFooterComponent={warnings}
             ListHeaderComponent={pillsRow}
             {...searchPullScrollProps}
             contentContainerStyle={[styles.homeListContent, { paddingBottom: bottomInset }]}

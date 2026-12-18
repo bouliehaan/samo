@@ -15,6 +15,7 @@ import {
     type SamoRadioState,
     ServerType,
     commandSamoRadioDevice,
+    getFetch,
     getSamoRadioDeviceState,
     isSamoRadioDeviceConnected,
     listSamoChannels,
@@ -40,6 +41,8 @@ import {
     samoRadioQueueForSend,
     samoRadioStationRefFromPlayable,
 } from '../utils/samo-radio-queue';
+import { describeError } from '../utils/error-message';
+import { nativeFetch, samoFetch } from './samo-fetch';
 
 /**
  * samo-radio from the phone's side.
@@ -50,6 +53,10 @@ import {
  * rather than taking it as an argument, because they are called from event
  * handlers that would otherwise have to thread auth through three components.
  */
+
+/** For what is asked every few seconds: an answer that takes longer than this
+ *  describes the past. */
+const pollFetch = getFetch(nativeFetch, 10_000);
 
 const connection = () => {
     const { serverConnection } = getAuthSession();
@@ -98,7 +105,7 @@ export const refreshSamoRadioDevices = async (
         return [];
     }
     try {
-        const devices = await listSamoRadioDevices(fetch, authentication, { signal });
+        const devices = await listSamoRadioDevices(pollFetch, authentication, { signal });
         if (signal?.aborted) {
             return getSamoRadioDevices();
         }
@@ -110,30 +117,10 @@ export const refreshSamoRadioDevices = async (
         // An abort is this app changing its mind (tab switch, unmount), not
         // the server failing to answer — it proves nothing either way.
         if (!signal?.aborted) {
-            setSamoRadioReach(samoRadioReachFor(false, describeReachFailure(error)));
+            setSamoRadioReach(samoRadioReachFor(false, describeError(error, 'The server did not respond.')));
         }
         return getSamoRadioDevices();
     }
-};
-
-/**
- * A fetch failure, in words that name the actual problem.
- *
- * React Native's fetch reports every transport failure — DNS, refused, routed
- * into a tunnel that cannot see the LAN — as the same bare "Network request
- * failed", which tells the reader nothing they did not already know from the
- * blank screen. Where the message is that empty, it is replaced with the one
- * fact that is always true and always actionable: this phone, on this network,
- * could not open a connection to the address the server is configured at.
- */
-export const describeReachFailure = (error: unknown): string => {
-    const raw = (
-        error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-    ).trim();
-    if (!raw || /network request failed/i.test(raw) || /\btimeout\b/i.test(raw)) {
-        return "This phone can't open a connection to the server's address from the network it's on.";
-    }
-    return raw;
 };
 
 /**
@@ -152,7 +139,7 @@ export const refreshSamoRadioDeviceState = async (deviceId: string): Promise<voi
     try {
         patchSamoRadioDeviceState(
             deviceId,
-            await getSamoRadioDeviceState(fetch, authentication, deviceId),
+            await getSamoRadioDeviceState(samoFetch, authentication, deviceId),
         );
     } catch {
         // Left to the next poll.
@@ -181,7 +168,7 @@ export const fetchSamoRadioKeepableTrackId = async (
         return null;
     }
     try {
-        const now = await getSamoChannelNowPlaying(fetch, authentication, channelId, { signal });
+        const now = await getSamoChannelNowPlaying(samoFetch, authentication, channelId, { signal });
         return now.keepableTrackId ?? null;
     } catch {
         // No answer is the same as no offer. A failed read here must never
@@ -217,39 +204,32 @@ export const keepSamoRadioAiringTrack = async (
  * Read straight from samo rather than through the device: the phone is already
  * talking to the server, and one round trip answers for every device.
  */
-export const refreshSamoRadioStations = async (
-    signal?: AbortSignal,
-): Promise<SamoRadioStationRef[]> => {
+export const refreshSamoRadioStations = async (signal?: AbortSignal): Promise<void> => {
     const authentication = connection();
     if (!authentication) {
         setSamoRadioStations([]);
-        return [];
+        return;
     }
-    const [channels, stations] = await Promise.all([
-        listSamoChannels(fetch, authentication, { signal }).catch(() => []),
-        listSamoInternetRadioStations(fetch, authentication, { signal })
-            .then((page) => page?.items ?? [])
-            .catch(() => []),
-    ]);
-    const tunable: SamoRadioStationRef[] = [
-        ...channels.map((channel) => ({
-            id: channel.id,
-            kind: 'channel' as const,
-            name: channel.name,
-        })),
-        ...stations
-            .filter((station) => station.enabled !== false)
-            .map((station) => ({
-                id: station.id,
-                kind: 'station' as const,
-                name: station.name,
-            })),
-    ];
-    if (signal?.aborted) {
-        return [];
+    if (isOfflineNow()) {
+        return;
     }
-    setSamoRadioStations(tunable);
-    return tunable;
+    try {
+        const [channels, stations] = await Promise.all([
+            listSamoChannels(samoFetch, authentication, { signal }),
+            listSamoInternetRadioStations(samoFetch, authentication, { signal }),
+        ]);
+        if (signal?.aborted) {
+            return;
+        }
+        setSamoRadioStations([
+            ...channels.map(({ id, name }) => ({ id, kind: 'channel' as const, name })),
+            ...(stations?.items ?? [])
+                .filter((station) => station.enabled !== false)
+                .map(({ id, name }) => ({ id, kind: 'station' as const, name })),
+        ]);
+    } catch {
+        // The list that is there stands, as it does for the devices.
+    }
 };
 
 const requireConnection = () => {
@@ -278,7 +258,7 @@ export const sendToSamoRadio = async (input: {
     if (input.items.length === 0) {
         throw new Error('Nothing to send.');
     }
-    return playToSamoRadioDevice(fetch, authentication, input.deviceId, {
+    return playToSamoRadioDevice(samoFetch, authentication, input.deviceId, {
         append: input.append,
         items: input.items,
         startIndex: input.startIndex,
@@ -388,16 +368,16 @@ export const samoRadioRefForCatalogItem = (
 export const tuneSamoRadio = async (
     deviceId: string,
     station: SamoRadioStationRef,
-): Promise<SamoRadioState> => tuneSamoRadioDevice(fetch, requireConnection(), deviceId, station);
+): Promise<SamoRadioState> => tuneSamoRadioDevice(samoFetch, requireConnection(), deviceId, station);
 
 export const controlSamoRadio = async (
     deviceId: string,
     command: SamoRadioCommand,
 ): Promise<SamoRadioState> =>
-    commandSamoRadioDevice(fetch, requireConnection(), deviceId, command);
+    commandSamoRadioDevice(samoFetch, requireConnection(), deviceId, command);
 
 export const setSamoRadioVolume = async (
     deviceId: string,
     volume: number,
 ): Promise<SamoRadioState> =>
-    setSamoRadioDeviceVolume(fetch, requireConnection(), deviceId, volume);
+    setSamoRadioDeviceVolume(samoFetch, requireConnection(), deviceId, volume);

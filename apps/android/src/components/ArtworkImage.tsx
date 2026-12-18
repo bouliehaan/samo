@@ -15,7 +15,7 @@ import { useServerConnections } from '../contexts/server-connections';
 import {
     type ArtworkCopy,
     peekArtworkCopy,
-    subscribeArtworkIndex,
+    subscribeArtworkCover,
 } from '../services/artwork-cache';
 import { canonicalArtworkKey } from '../utils/artwork-canonical';
 import { getArtworkWidth, sizeArtworkSource } from '../utils/artwork-size';
@@ -209,7 +209,7 @@ export const ArtworkImage = ({
         if (pinnedCopy !== null || !remoteUri) {
             return;
         }
-        return subscribeArtworkIndex(() => setIndexEpoch((current) => current + 1));
+        return subscribeArtworkCover(remoteUri, () => setIndexEpoch((current) => current + 1));
     }, [pinnedCopy, remoteUri]);
 
     // A genuinely new cover (canonical identity changed) clears BOTH latches so

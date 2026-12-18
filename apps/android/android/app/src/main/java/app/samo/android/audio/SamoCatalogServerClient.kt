@@ -36,8 +36,13 @@ internal object SamoCatalogServerClient {
 
     enum class FailureKind { Network, Auth, Server }
 
-    class FetchException(val kind: FailureKind, message: String, cause: Throwable? = null) :
-        Exception(message, cause)
+    /** [status]: the HTTP status the server answered with, when it answered. */
+    class FetchException(
+        val kind: FailureKind,
+        message: String,
+        cause: Throwable? = null,
+        val status: Int? = null,
+    ) : Exception(message, cause)
 
     /**
      * Mint a fresh stream token for [auth]. Returns null on transient failure
@@ -240,6 +245,12 @@ internal object SamoCatalogServerClient {
         }
     }
 
+    /** True when the list at [path] has nothing in it at all. */
+    fun listIsEmpty(auth: SamoAuthMirror.Connection, path: String): Boolean {
+        val page = fetchPage(auth, path, 0, null, emptyMap())
+        return page.records.isEmpty() && page.total <= 0
+    }
+
     /** Single-entity GET that must return a JSON object (detail crawls). */
     fun fetchObject(
         auth: SamoAuthMirror.Connection,
@@ -307,10 +318,14 @@ internal object SamoCatalogServerClient {
                 throw FetchException(FailureKind.Network, "read failed for $path", error)
             }
             if (status == 401 || status == 403) {
-                throw FetchException(FailureKind.Auth, "$path: HTTP $status")
+                throw FetchException(FailureKind.Auth, "$path: HTTP $status", status = status)
             }
             if (status !in 200..299) {
-                throw FetchException(FailureKind.Server, "$path: HTTP $status — ${raw.take(200)}")
+                throw FetchException(
+                    FailureKind.Server,
+                    "$path: HTTP $status — ${raw.take(200)}",
+                    status = status,
+                )
             }
             return try {
                 // Try object first; if it's an array, parse as one.

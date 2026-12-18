@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { type MobileHomeContent } from '@samo/core/mobile';
+import { getMobileContentSource, type MobileHomeContent } from '@samo/core/mobile';
 import { testServerAuthentication } from '../../../../packages/core/src/test-fixtures';
+import { type CatalogSyncState } from './catalog/catalog-sync-state';
 import { type AndroidHomeContentState } from './home-content';
 
 const mocks = vi.hoisted(() => ({
     auth: null as ReturnType<typeof testServerAuthentication> | null,
     build: vi.fn(),
     state: { status: 'idle' } as AndroidHomeContentState,
+    syncStates: [] as CatalogSyncState[],
     writes: [] as AndroidHomeContentState[],
 }));
 
@@ -14,6 +16,7 @@ vi.mock('../state/auth-session', () => ({
     getAuthSession: () => ({ serverConnection: mocks.auth }),
 }));
 vi.mock('../state/app-navigation', () => ({
+    getAppNavigation: () => ({ homeContentState: mocks.state }),
     setHomeContentState: (
         next: AndroidHomeContentState | ((state: AndroidHomeContentState) => AndroidHomeContentState),
     ) => {
@@ -25,17 +28,19 @@ vi.mock('../state/app-session', () => ({ setRecentContentItems: vi.fn() }));
 vi.mock('../state/network-state', () => ({ isOfflineNow: () => true }));
 vi.mock('../state/samo-radio', () => ({ samoRadioReachFor: vi.fn(), setSamoRadioReach: vi.fn() }));
 vi.mock('./catalog/catalog-reads', () => ({ buildCatalogHomeContent: mocks.build }));
+vi.mock('./catalog/catalog-sync-state', () => ({ getCatalogSyncStates: () => mocks.syncStates }));
 vi.mock('./home-hero-visit', () => ({
     homeHeroAccountKey: (auth: ReturnType<typeof testServerAuthentication>) =>
         `${auth.serverId}:${auth.userId}`,
     loadHomeHeroRecommendation: vi.fn(),
 }));
-vi.mock('./samo-radio', () => ({ describeReachFailure: vi.fn(), refreshSamoRadioDevices: vi.fn() }));
-vi.mock('./recent-content', () => ({
-    loadPersistedRecentContentItems: vi.fn(),
-    savePersistedRecentContentItems: vi.fn(),
+vi.mock('./samo-radio', () => ({ refreshSamoRadioDevices: vi.fn() }));
+vi.mock('../handlers/recents', () => ({ hydrateRecentContent: vi.fn() }));
+vi.mock('./recent-content', () => ({ savePersistedRecentContentItems: vi.fn() }));
+vi.mock('./recent-content-sync', () => ({
+    loadServerRecents: vi.fn(),
+    mergeServerRecents: vi.fn(),
 }));
-vi.mock('./recent-content-sync', () => ({ mergeServerRecentlyPlayedIntoRecents: vi.fn() }));
 vi.mock('../utils/recent-content-dedupe', () => ({
     collectFreshAlbumItems: vi.fn(),
     reconcileRecentContentItemsIfChanged: vi.fn(),
@@ -52,6 +57,7 @@ beforeEach(() => {
     vi.resetModules();
     mocks.auth = testServerAuthentication({ serverId: 'server-a', userId: 'user-a' });
     mocks.state = { status: 'idle' };
+    mocks.syncStates = [];
     mocks.writes = [];
     mocks.build.mockReset().mockResolvedValue(content);
 });
@@ -106,5 +112,50 @@ describe('Home startup and account changes', () => {
         finish(content);
         await pending;
         expect(mocks.state).toEqual({ content: replacement, status: 'loaded' });
+    });
+});
+
+describe('Home with no library on the phone', () => {
+    const syncOf = (status: CatalogSyncState['status']): CatalogSyncState => ({
+        detailCount: 0,
+        itemCount: 0,
+        sourceId: getMobileContentSource(mocks.auth!).id,
+        status,
+        trackCount: 0,
+        updatedAt: 1,
+    });
+
+    beforeEach(() => {
+        mocks.build.mockResolvedValue(null);
+    });
+
+    it('keeps loading while the first sync is still running', async () => {
+        mocks.syncStates = [syncOf('syncing')];
+        const { refreshHomeFromMirror } = await import('./home-flow');
+        await refreshHomeFromMirror();
+        expect(mocks.state).toEqual({ status: 'loading' });
+    });
+
+    it('shows an empty Home once a sync found nothing', async () => {
+        mocks.syncStates = [syncOf('synced')];
+        const { refreshHomeFromMirror } = await import('./home-flow');
+        await refreshHomeFromMirror();
+        expect(mocks.state).toMatchObject({ content: { sections: [] }, status: 'loaded' });
+    });
+
+    it('says the sync failed instead of loading for good', async () => {
+        mocks.syncStates = [syncOf('error')];
+        const { refreshHomeFromMirror } = await import('./home-flow');
+        await refreshHomeFromMirror();
+        expect(mocks.state.status).toBe('error');
+    });
+
+    it('paints again when the sync it waits on finishes', async () => {
+        mocks.syncStates = [syncOf('syncing')];
+        const { refreshHomeFromMirror, settleHomeAfterSync } = await import('./home-flow');
+        await refreshHomeFromMirror();
+        mocks.syncStates = [syncOf('synced')];
+        settleHomeAfterSync(mocks.syncStates);
+        await vi.waitFor(() => expect(mocks.state.status).toBe('loaded'));
     });
 });

@@ -40,6 +40,7 @@ import {
     invalidateMediaDetail,
     updateLoadedMediaDetail,
 } from './media-detail-handlers';
+import { describeError } from '../utils/error-message';
 
 /**
  * Long-press → Delete on a playlist row. Confirms, deletes on the server,
@@ -104,9 +105,7 @@ export const handleDeletePlaylistForItem = (item: AndroidRecentContentSourceItem
                         void triggerCatalogSyncNow();
                     } catch (error) {
                         setContextMenuFeedback(
-                            error instanceof Error
-                                ? error.message
-                                : 'Failed to delete playlist',
+                            describeError(error, 'Failed to delete playlist'),
                         );
                     }
                 })();
@@ -198,9 +197,7 @@ const removeTrackFromPlaylistTarget = (
                             }
                             Alert.alert(
                                 'Remove from playlist',
-                                error instanceof Error
-                                    ? error.message
-                                    : 'Failed to update playlist',
+                                describeError(error, 'Failed to update playlist'),
                             );
                         }
                     })();
@@ -385,7 +382,7 @@ export const handleCreatePlaylistFromRoot = async (name: string): Promise<void> 
         });
     } catch (error) {
         setPlaylistMenuRootState({
-            message: error instanceof Error ? error.message : 'Failed to create playlist',
+            message: describeError(error, 'Failed to create playlist'),
             status: 'error',
         });
     }
@@ -460,9 +457,7 @@ export const handleAddToPlaylistFromRoot = async (playlist: MobileHomeItem): Pro
             } catch (error) {
                 setPlaylistMenuRootState({
                     message:
-                        error instanceof Error
-                            ? error.message
-                            : 'Could not save this track to your library.',
+                        describeError(error, 'Could not save this track to your library.'),
                     status: 'error',
                 });
                 return;
@@ -514,10 +509,14 @@ export const handleAddToPlaylistFromRoot = async (playlist: MobileHomeItem): Pro
             // Also what downloads the track, if this playlist is held offline.
             void triggerCatalogSyncNow();
         } catch (error) {
-            setPlaylistMenuRootState({
-                message: error instanceof Error ? error.message : 'Failed to add to playlist',
-                status: 'error',
-            });
+            const message = describeError(error, `Could not add to ${playlist.title}`);
+            if (getMediaOverlays().playlistMenuRoot === playlistMenuRoot) {
+                setPlaylistMenuRootState({ message, status: 'error' });
+            } else {
+                // The sheet closed on the success it showed first, so its
+                // error state would never be seen.
+                Alert.alert('Playlist', message);
+            }
         }
         return;
     }
@@ -570,7 +569,7 @@ export const handleAddToPlaylistFromRoot = async (playlist: MobileHomeItem): Pro
         });
     } catch (error) {
         setPlaylistMenuRootState({
-            message: error instanceof Error ? error.message : 'Failed to add to playlist',
+            message: describeError(error, 'Failed to add to playlist'),
             status: 'error',
         });
     }
@@ -634,7 +633,7 @@ export const handleKeepExploTracks = async (
         }
     } catch (error) {
         setContextMenuFeedback(
-            error instanceof Error ? error.message : 'Could not keep these tracks.',
+            describeError(error, 'Could not keep these tracks.'),
         );
     }
 };

@@ -6,7 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * THE catalog sync engine. Kotlin is the single owner of the on-device mirror:
@@ -100,29 +99,43 @@ internal object SamoCatalogSync {
 
     data class Summary(val results: List<SourceResult>)
 
-    private val isRunning = AtomicBoolean(false)
+    private val runLock = Any()
 
     /**
-     * Run the sync for the active Samo connection.
+     * Syncs the signed-in server's catalog; null when there is none. One sync
+     * at a time: a second caller waits for the first and then makes its own
+     * pass, which picks up whatever changed meanwhile. (It used to return at
+     * once, so an edit made while the periodic sync ran waited half an hour.)
      */
-    fun runAll(context: Context, connection: SamoAuthMirror.Connection): Summary {
-        if (!isRunning.compareAndSet(false, true)) {
-            Log.w(TAG, "catalog sync aborted: another sync is already in progress")
-            return Summary(emptyList())
-        }
-
+    fun runAll(context: Context): Summary? = synchronized(runLock) {
+        val app = context.applicationContext
+        // A process started for this sync alone has not looked for the server
+        // on the network the phone is on now: the address on file is wherever
+        // it last was.
+        if (!SamoServerAddress.isCurrent) SamoServerAddress.recheck(app)
+        val connection = SamoAuthMirror.loadSamo(app).firstOrNull() ?: return null
+        // Wants the catalog quiet, which it is while this lock is held.
+        SamoCatalogWriter.rebuildForPageSizeIfNeeded(app)
+        val sourceId = connectionKey(connection)
         try {
-            val result = runOne(context, connection)
-            return Summary(listOf(result))
+            val result = try {
+                runOne(app, connection)
+            } catch (error: SamoCatalogServerClient.FetchException) {
+                // The server may have moved since the address was chosen (the
+                // phone left home). Once, if it answers somewhere.
+                if (error.kind != SamoCatalogServerClient.FailureKind.Network) throw error
+                if (!SamoServerAddress.recheck(app)) throw error
+                val now = SamoAuthMirror.loadSamo(app).firstOrNull { connectionKey(it) == sourceId }
+                    ?: throw error
+                runOne(app, now)
+            }
+            Summary(listOf(result))
         } catch (error: Throwable) {
-            Log.w(TAG, "source ${connectionKey(connection)} failed", error)
-            val sourceId = connectionKey(connection)
+            Log.w(TAG, "source $sourceId failed", error)
             SamoCatalogSyncEvents.emit(sourceId, "error", 0, 0, 0, error.message)
-            return Summary(
+            Summary(
                 listOf(SourceResult(sourceId, 0L, 0L, 0L, listOf(error.message ?: error::class.java.simpleName)))
             )
-        } finally {
-            isRunning.set(false)
         }
     }
 
@@ -250,13 +263,6 @@ internal object SamoCatalogSync {
             }
         }
 
-        // Unconditional, unlike the watermark prune above: detail rows grow as
-        // the user BROWSES, not as the library changes, so a mirror that never
-        // takes a full sync again still needs its detail cache bounded.
-        SamoCatalogWriter.withTransactionImmediate(context) { db ->
-            SamoCatalogWriter.pruneDetailsToByteLimit(db, sourceId)
-        }
-
         // The cursor advances ONLY on a clean run. A run with errors keeps the
         // prior watermark so the next delta re-pulls the same window — upserts
         // are idempotent, so replays are safe and nothing is silently skipped.
@@ -281,6 +287,12 @@ internal object SamoCatalogSync {
         // hiccup never fails the sync.
         SamoCatalogSearch.reconcile(context, sourceId)
 
+        // Whether the mirror now holds anything it did not, so the app does
+        // not re-derive Home and Library from an unchanged library after every
+        // sync. A full pass rewrote everything.
+        val changed = ranFull ||
+            counts.items + counts.tracks + counts.details + counts.deleted > 0
+
         val finalCounts = SamoCatalogWriter.withTransactionImmediate(context) { db ->
             val sourceCounts = SamoCatalogWriter.getSourceCounts(db, sourceId)
             if (!hadRealErrors || counts.items > 0 || counts.tracks > 0) {
@@ -288,6 +300,7 @@ internal object SamoCatalogSync {
             } else {
                 SamoCatalogWriter.markSyncFailed(db, sourceId, errors.joinToString("; ").take(500))
             }
+            if (changed) SamoCatalogWriter.markMirrorChanged(db, sourceId, System.currentTimeMillis())
             sourceCounts
         }
 
@@ -315,6 +328,8 @@ internal object SamoCatalogSync {
         val tracks: Long,
         val details: Long,
         val errors: List<String>,
+        /** Rows taken out because the server no longer has them. */
+        val deleted: Long = 0,
     )
 
     /**
@@ -571,19 +586,47 @@ internal object SamoCatalogSync {
 
         // Manifest-based deletion reconcile across every table.
         val manifestIds = manifest.optJSONObject("ids") ?: JSONObject()
+
+        // Type-wipe guard (sibling of the prune guard): a manifest that lists
+        // ZERO ids for a type the mirror has is more likely a server-side
+        // hiccup (partial reload, broken sub-table) than a real mass deletion —
+        // on 2026-06-12 exactly that silently erased every podcast from the
+        // device. It is believed only when the type's own list is empty too:
+        // someone deleting their last playlist would otherwise park the cursor
+        // on an error for good. Asked here, outside the write transaction.
+        val confirmedEmpty = HashSet<String>()
+        val lists = COLLECTION_VARIANTS.map { Triple(it.catalogType, it.manifestKey, it.path) } +
+            Triple("tracks", "tracks", "/music/tracks")
+        for ((catalogType, manifestKey, path) in lists) {
+            if ((manifestIds.optJSONArray(manifestKey)?.length() ?: 0) > 0) continue
+            val mirrorHasSome = SamoCatalogWriter.withTransactionImmediate(context) { db ->
+                if (catalogType == "tracks") {
+                    SamoCatalogWriter.getDistinctTrackIds(db, sourceId, listOf("album")).isNotEmpty()
+                } else {
+                    SamoCatalogWriter.getItemIdsByType(db, sourceId, catalogType).isNotEmpty()
+                }
+            }
+            if (!mirrorHasSome) continue
+            val empty = try {
+                SamoCatalogServerClient.listIsEmpty(conn, path)
+            } catch (error: SamoCatalogServerClient.FetchException) {
+                if (error.kind == SamoCatalogServerClient.FailureKind.Network ||
+                    error.kind == SamoCatalogServerClient.FailureKind.Auth
+                ) {
+                    throw error
+                }
+                false
+            }
+            if (empty) confirmedEmpty.add(catalogType)
+        }
+
+        var deleted = 0L
         SamoCatalogWriter.withTransactionImmediate(context) { db ->
             for (variant in COLLECTION_VARIANTS) {
                 val serverSet = jsonStringArrayToSet(manifestIds.optJSONArray(variant.manifestKey))
                 val justUpserted = justUpsertedByVariant[variant.catalogType] ?: emptySet()
                 val localIds = SamoCatalogWriter.getItemIdsByType(db, sourceId, variant.catalogType)
-                // Type-wipe guard (sibling of the prune guard): a manifest that
-                // lists ZERO ids for a type the mirror has plenty of is far more
-                // likely a server-side hiccup (partial reload, broken sub-table)
-                // than a real mass deletion — and on 2026-06-12 exactly that
-                // silently erased every podcast from the device. Skip the type,
-                // record an error (parks the cursor for retry); when the server
-                // recovers, the completeness backfill restores the mirror.
-                if (serverSet.isEmpty() && localIds.isNotEmpty()) {
+                if (serverSet.isEmpty() && localIds.isNotEmpty() && variant.catalogType !in confirmedEmpty) {
                     errors.add(
                         "manifest lists 0 ${variant.catalogType} but mirror has ${localIds.size}; reconcile skipped",
                     )
@@ -591,6 +634,7 @@ internal object SamoCatalogSync {
                 }
                 val removed = localIds.filter { it !in serverSet && it !in justUpserted }
                 if (removed.isNotEmpty()) {
+                    deleted += removed.size
                     SamoCatalogWriter.deleteItemsByIds(db, sourceId, variant.catalogType, removed)
                     if (variant.catalogType == "album") {
                         SamoCatalogWriter.deleteTracksByTrackIds(db, sourceId, removed, listOf("album"))
@@ -609,17 +653,18 @@ internal object SamoCatalogSync {
             val musicContainers = listOf("album")
             val serverTracks = jsonStringArrayToSet(manifestIds.optJSONArray("tracks"))
             val localTrackIds = SamoCatalogWriter.getDistinctTrackIds(db, sourceId, musicContainers)
-            if (serverTracks.isEmpty() && localTrackIds.isNotEmpty()) {
+            if (serverTracks.isEmpty() && localTrackIds.isNotEmpty() && "tracks" !in confirmedEmpty) {
                 errors.add("manifest lists 0 tracks but mirror has ${localTrackIds.size}; reconcile skipped")
             } else {
                 val removedTracks = localTrackIds.filter { it !in serverTracks && it !in justUpsertedTrackIds }
                 if (removedTracks.isNotEmpty()) {
+                    deleted += removedTracks.size
                     SamoCatalogWriter.deleteTracksByTrackIds(db, sourceId, removedTracks, musicContainers)
                 }
             }
         }
 
-        return Counts(totalItems, totalTracks, details, errors)
+        return Counts(totalItems, totalTracks, details, errors, deleted)
     }
 
     // -----------------------------------------------------------------------
@@ -653,13 +698,23 @@ internal object SamoCatalogSync {
         var stored = 0L
         try {
             for (batch in targets.chunked(DETAIL_FETCH_CONCURRENCY * 4)) {
+                // Gone from the server since the list was read, or never a page
+                // of its own (an artist named only on a track). Not an error:
+                // one used to hold the cursor back for good, so every sync
+                // re-pulled an ever-growing window and never caught up.
+                val gone = mutableListOf<DetailTarget>()
                 val tasks = batch.map { target ->
                     Callable<Pair<DetailTarget, JSONObject?>> {
                         try {
                             target to fetchDetailBundle(conn, target)
                         } catch (error: Throwable) {
+                            val status = (error as? SamoCatalogServerClient.FetchException)?.status
                             synchronized(errors) {
-                                errors.add("detail ${target.kind} ${target.id}: ${error.message ?: error::class.java.simpleName}")
+                                if (status == 404 || status == 410) {
+                                    gone.add(target)
+                                } else {
+                                    errors.add("detail ${target.kind} ${target.id}: ${error.message ?: error::class.java.simpleName}")
+                                }
                             }
                             target to null
                         }
@@ -722,6 +777,13 @@ internal object SamoCatalogSync {
                     )
                 }
 
+                if (gone.isNotEmpty()) {
+                    SamoCatalogWriter.withTransactionImmediate(context) { db ->
+                        gone.groupBy { it.kind }.forEach { (kind, targets) ->
+                            SamoCatalogWriter.deleteDetailsByEntityIds(db, sourceId, kind, targets.map { it.id })
+                        }
+                    }
+                }
                 if (detailBindings.isNotEmpty() || trackBindings.isNotEmpty()) {
                     SamoCatalogWriter.withTransactionImmediate(context) { db ->
                         // Purge stale child rows before writing the fresh set.

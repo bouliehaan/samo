@@ -378,13 +378,14 @@ export const resolveNativeArtworkUrl = (
  *
  * Only what needs a token waits for one. Native finds the token for a song or an
  * episode itself, when and if it has to open a stream: one that is on the phone
- * starts without asking the server for anything. A cast receiver is handed the
- * URL as it is, so `casting` waits.
+ * starts without asking the server for anything, and so does anything `local`
+ * (it will play from the phone). A cast receiver is handed the URL as it is, so
+ * `casting` waits.
  */
 export const preparePlaybackItemForNative = async (
     item: MobilePlayableAudio,
     serverConnection: ServerAuthenticationResult | null,
-    options?: { casting?: boolean },
+    options?: { casting?: boolean; local?: boolean },
 ): Promise<MobilePlayableAudio> => {
     const contentSource = getContentSourceFromPlaybackItem(item, serverConnection);
     const sourceAuth = contentSource
@@ -396,7 +397,8 @@ export const preparePlaybackItemForNative = async (
     const auth = sourceAuth ?? urlAuth;
 
     const nativeFindsToken =
-        !options?.casting && (item.source === 'music' || item.source === 'podcast');
+        !options?.casting &&
+        (options?.local === true || item.source === 'music' || item.source === 'podcast');
     let streamToken: string | undefined;
     if (auth && nativeFindsToken) {
         streamToken = getCachedSamoStreamToken(auth);

@@ -264,6 +264,12 @@ internal class SamoTrackStore(
                 null
             } catch (error: IOException) {
                 error
+            } catch (error: Exception) {
+                // Not the network: the same request would fail the same way, so
+                // the song is refused rather than retried. Left to escape, it
+                // ended this thread with `fetcher` still set (nothing fetched
+                // again) or took the app down. The player reports the cause.
+                RefusedException(IOException(error))
             }
             lock.withLock {
                 val abandoned = !stillRight(job)

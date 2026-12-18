@@ -40,6 +40,8 @@ interface SamoCatalogQueryNativeModule {
 }
 
 export interface NativeCatalogSyncStateRow {
+    /** When a sync last changed what the mirror holds. */
+    changedAt?: number;
     detailCount: number;
     error?: string;
     itemCount: number;

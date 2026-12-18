@@ -194,6 +194,8 @@ internal object SamoTracks {
             SamoDownloads.localUriForTrack(context, key.trackId, key.sourceId)?.let { local ->
                 try {
                     val length = openWith(files, spec.withUri(Uri.parse(local)))
+                    // Opened at its end: there is nothing left to read, and that is all.
+                    if (length == 0L && spec.position > 0) return length
                     // Unknown is what an SD card says of an empty file.
                     if (length <= 0) throw IOException("Nothing in the file")
                     return length

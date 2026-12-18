@@ -38,6 +38,7 @@ import { ArtistDetailSections } from './ArtistDetailSections';
 import { DetailHeroArtwork, MediaDetailCollapsedTopbar, MediaDetailHero } from './MediaDetailHero';
 import { MediaDetailTrackRow } from './MediaDetailTrackRow';
 import { PlaylistFloatingSearch } from './PlaylistFloatingSearch';
+import { describeError } from '../utils/error-message';
 
 // Stable-identity placeholder rows for the loading state, so the unified detail
 // list shows skeleton rows under the (persistent) hero while the real tracks load.
@@ -376,9 +377,7 @@ export const MediaDetailLoaded = memo(function MediaDetailLoaded({
                             } catch (error) {
                                 Alert.alert(
                                     'Remove tracks',
-                                    error instanceof Error
-                                        ? error.message
-                                        : 'Failed to update playlist',
+                                    describeError(error, 'Failed to update playlist'),
                                 );
                             } finally {
                                 setPlaylistManageSaving(false);

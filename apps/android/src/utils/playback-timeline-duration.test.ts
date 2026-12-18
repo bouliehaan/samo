@@ -2,7 +2,12 @@ import { type MobilePlayableAudio } from '@samo/core/mobile';
 import { describe, expect, it } from 'vitest';
 
 import { type AndroidPlaybackState } from '../types/playback';
-import { getPlaybackDurationMs, getSeekSegments } from './playback-time';
+import {
+    getPlaybackDurationMs,
+    getRestingDurationMs,
+    getRestingPositionMs,
+    getSeekSegments,
+} from './playback-time';
 
 /**
  * A 40-hour book ripped one chapter per file. The player is inside file 4 of
@@ -68,5 +73,24 @@ describe('getPlaybackDurationMs for a multi-file audiobook', () => {
             timelineDurationSeconds: 28_260,
         });
         expect(getPlaybackDurationMs(playing(single, 28_260_000))).toBe(28_260_000);
+    });
+});
+
+describe('a book with nothing loaded, as a restart leaves it', () => {
+    it('shows the place Play will start, on the book', () => {
+        const item = bookItem({ initialPositionSeconds: 87 });
+        expect(getRestingPositionMs(item)).toBe((1800 + 87) * 1000);
+        expect(getRestingDurationMs(item)).toBe(144_000_000);
+    });
+
+    it('shows a song from where it was left, at its own length', () => {
+        const song = bookItem({
+            initialPositionSeconds: 30,
+            progressOffsetSeconds: undefined,
+            source: 'music',
+            timelineDurationSeconds: undefined,
+        });
+        expect(getRestingPositionMs(song)).toBe(30_000);
+        expect(getRestingDurationMs(song)).toBe(600_000);
     });
 });

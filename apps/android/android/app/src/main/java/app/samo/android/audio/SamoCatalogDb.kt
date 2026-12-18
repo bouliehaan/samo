@@ -423,6 +423,9 @@ internal object SamoCatalogDb {
         val trackCount: Long,
         val detailCount: Long,
         val updatedAt: Long,
+        /** When a sync last changed the mirror's content; null if none has
+         *  since this was first recorded. */
+        val changedAt: Long?,
     )
 
     fun querySyncStates(context: Context): List<SyncStateRow> {
@@ -432,11 +435,14 @@ internal object SamoCatalogDb {
             db.rawQuery(
                 """
                 SELECT source_id, status, last_synced_at, last_attempt_at, error,
-                       item_count, track_count, detail_count, updated_at
+                       item_count, track_count, detail_count, updated_at, *
                 FROM catalog_sync_state
                 """.trimIndent(),
                 null,
             ).use { c ->
+                // Read by name: the column is added when the writer first opens,
+                // which a fresh install's first read can come before.
+                val changedAt = c.getColumnIndex("changed_at")
                 while (c.moveToNext()) {
                     rows.add(
                         SyncStateRow(
@@ -449,6 +455,7 @@ internal object SamoCatalogDb {
                             trackCount = c.getLong(6),
                             detailCount = c.getLong(7),
                             updatedAt = c.getLong(8),
+                            changedAt = if (changedAt < 0 || c.isNull(changedAt)) null else c.getLong(changedAt),
                         ),
                     )
                 }

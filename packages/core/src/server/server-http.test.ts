@@ -4,7 +4,10 @@ import {
     getFetch,
     isRetryableTransportError,
     normalizeBaseUrl,
+    requestJson,
+    type SamoFetch,
     SamoHttpError,
+    withRequestTimeout,
 } from './server-http';
 
 describe('normalizeBaseUrl', () => {
@@ -49,7 +52,7 @@ describe('getFetch', () => {
         const wrapped = getFetch(fetcher);
         const result = await wrapped('https://samo.test/api/v1/podcasts');
 
-        expect(result).toBe(okResponse);
+        expect(result).toMatchObject({ ok: true, status: 200 });
         expect(fetcher).toHaveBeenCalledTimes(2);
     });
 
@@ -68,7 +71,7 @@ describe('getFetch', () => {
 
         const result = await getFetch(fetcher)('https://samo.test/api/v1/podcasts');
 
-        expect(result).toBe(okResponse);
+        expect(result).toMatchObject({ ok: true, status: 200 });
         expect(fetcher).toHaveBeenCalledTimes(2);
     });
 
@@ -113,7 +116,7 @@ describe('getFetch', () => {
         const wrapped = getFetch(fetcher);
         const result = await wrapped('https://samo.test/api/v1/podcasts');
 
-        expect(result).toBe(errorResponse);
+        expect(result).toMatchObject({ ok: false, status: 500 });
         expect(fetcher).toHaveBeenCalledTimes(1);
     });
 
@@ -217,6 +220,154 @@ describe('getFetch', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe('withRequestTimeout', () => {
+    const outcome = (request: Promise<unknown>) =>
+        request.then(
+            () => 'answered',
+            (error: Error) => error.message,
+        );
+
+    // The connection died after the headers: expo/fetch had already resolved,
+    // the deadline had been cleared, and the read waited for ever.
+    it('ends a body that stops arriving', async () => {
+        vi.useFakeTimers();
+        try {
+            let signal: AbortSignal | undefined;
+            const fetcher: SamoFetch = async (_url, init) => {
+                signal = init?.signal;
+                return {
+                    json: async () => ({}),
+                    ok: true,
+                    status: 200,
+                    text: () => new Promise<string>(() => {}),
+                };
+            };
+            const response = await withRequestTimeout(fetcher, 30_000)('https://samo.test/x');
+            const read = outcome(response.text!());
+            await vi.advanceTimersByTimeAsync(59_000);
+            expect(signal?.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(1_000);
+            expect(await read).toBe('Request timed out after 60000ms');
+            expect(signal?.aborted).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('keeps its deadline when the caller has a signal of its own', async () => {
+        vi.useFakeTimers();
+        try {
+            const fetcher: SamoFetch = () => new Promise(() => {});
+            const request = outcome(
+                withRequestTimeout(fetcher, 5_000)('https://samo.test/x', {
+                    signal: new AbortController().signal,
+                }),
+            );
+            await vi.advanceTimersByTimeAsync(5_000);
+            expect(await request).toBe('Request timed out after 5000ms');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("passes the caller's abort on, in the answer and in the body", async () => {
+        const seen: (AbortSignal | undefined)[] = [];
+        const fetcher: SamoFetch = async (_url, init) => {
+            seen.push(init?.signal);
+            return {
+                json: async () => ({}),
+                ok: true,
+                status: 200,
+                // expo/fetch answers an aborted read with what it had.
+                text: async () => '{"items":[',
+            };
+        };
+        const caller = new AbortController();
+        const response = await withRequestTimeout(fetcher)('https://samo.test/x', {
+            signal: caller.signal,
+        });
+        expect(seen[0]?.aborted).toBe(false);
+        caller.abort();
+        expect(seen[0]?.aborted).toBe(true);
+        await expect(response.text!()).rejects.toThrow('Request aborted');
+
+        await withRequestTimeout(fetcher)('https://samo.test/x', { signal: caller.signal });
+        expect(seen[1]?.aborted).toBe(true);
+    });
+});
+
+describe('getFetch, given its own result', () => {
+    it('does not retry or stamp a request twice over', async () => {
+        const fetcher = vi.fn().mockRejectedValue(new TypeError('Network request failed'));
+        const wrapped = getFetch(fetcher);
+        expect(getFetch(wrapped)).toBe(wrapped);
+        await expect(getFetch(wrapped, 1_000)('https://samo.test/x')).rejects.toThrow();
+        expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('takes a deadline of its own over the one it was made with', async () => {
+        vi.useFakeTimers();
+        try {
+            const never = getFetch(() => new Promise(() => {}));
+            const request = getFetch(never, 2_000)('https://samo.test/x', { method: 'POST' }).catch(
+                (error: Error) => error.message,
+            );
+            await vi.advanceTimersByTimeAsync(2_000);
+            expect(await request).toBe('Request timed out after 2000ms');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe('requestJson', () => {
+    const answering = (...bodies: string[]) => {
+        const fetcher = vi.fn();
+        for (const body of bodies) {
+            fetcher.mockResolvedValueOnce({
+                json: async () => JSON.parse(body),
+                ok: true,
+                status: 200,
+                text: async () => body,
+            });
+        }
+        return fetcher;
+    };
+
+    it('asks again for an answer that was cut short', async () => {
+        const fetcher = answering('{"items":[1,', '{"items":[1,2]}');
+        await expect(requestJson(fetcher, 'https://samo.test/x')).resolves.toEqual({
+            items: [1, 2],
+        });
+        expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('never sends a change twice', async () => {
+        const fetcher = answering('{"id":', '{"id":1}');
+        await expect(
+            requestJson(fetcher, 'https://samo.test/x', { method: 'POST' }),
+        ).rejects.toThrow('Invalid JSON response from https://samo.test/x');
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives a request a deadline even when its caller passed a bare fetch', async () => {
+        vi.useFakeTimers();
+        try {
+            const request = requestJson(() => new Promise(() => {}), 'https://samo.test/x', {
+                method: 'POST',
+            }).catch((error: Error) => error.message);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(await request).toBe('Request timed out after 30000ms');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('reads an empty answer as success', async () => {
+        await expect(requestJson(answering(''), 'https://samo.test/x')).resolves.toBeUndefined();
     });
 });
 

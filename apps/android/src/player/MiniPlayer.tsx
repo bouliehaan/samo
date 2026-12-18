@@ -136,8 +136,11 @@ export const MiniPlayer = memo(({
               (displayItem.initialPositionSeconds ?? 0) * 1000,
           );
     const title = displayMetadata.title || displayItem?.title || '';
+    // Said where Play was pressed: a book the phone cannot reach plays nothing,
+    // and without this its reason showed only in the full player.
     const metadataLines =
-        playbackState.status === 'waiting_for_network' && playbackState.message
+        (playbackState.status === 'waiting_for_network' || playbackState.status === 'error') &&
+        playbackState.message
             ? [title, playbackState.message]
             : displayMetadata.lines;
     const miniBadgeProfile =

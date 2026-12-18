@@ -49,25 +49,21 @@ import {
     installCatalogSyncEventBridge,
     subscribeCatalogSyncCompleted,
 } from './src/services/catalog/catalog-sync-events';
-import { startCatalogChangeStream, stopCatalogChangeStream } from './src/services/catalog-change-stream';
-import { resumeDownloadsOnForeground } from './src/services/download-manager';
-import { refreshHomeFromMirror } from './src/services/home-flow';
+import { subscribeCatalogSyncState } from './src/services/catalog/catalog-sync-state';
+import { fsRemoveRetiredCaches } from './src/services/fs-storage';
+import { refreshHomeFromMirror, settleHomeAfterSync } from './src/services/home-flow';
 import { dropCachedMediaDetailsAfterSync } from './src/services/media-detail-freshness';
 import { refreshOpenMediaDetailAfterSync } from './src/handlers/media-detail-handlers';
+import { hydrateRecentContent } from './src/handlers/recents';
 import { loadHomeLayoutHint } from './src/services/home-layout-hint';
 import { formatJankBreadcrumb, traceAsync } from './src/services/jank-trace';
-import { installMemoryReport } from './src/services/mem-report';
-import {
-    refreshLibraryFromMirror,
-    resetLibraryContent,
-    startLibraryRelevantLoad,
-} from './src/services/library-flow';
+import { refreshLibraryFromMirror, resetLibraryContent } from './src/services/library-flow';
 import { loadLocalFavorites } from './src/services/local-favorites';
 import {
     installNetworkBootstrap,
     refreshNetworkOnForeground,
 } from './src/services/network-bootstrap';
-import { loadPersistedRecentContentItems } from './src/services/recent-content';
+import { installPlaybackQueuePersistence } from './src/services/persisted-queue';
 import { restoreServersOnce } from './src/services/server-session';
 import {
     getAppNavigation,
@@ -88,10 +84,7 @@ import {
 } from './src/theme/chrome-blur-targets';
 import { styles } from './src/theme/styles';
 import { fonts } from './src/theme/tokens';
-import {
-    HOME_ARTWORK_PREFETCH_LIMIT,
-    LIBRARY_FULL_COLLECTION_PREFETCH_DELAY_MS,
-} from './src/utils/app-constants';
+import { HOME_ARTWORK_PREFETCH_LIMIT } from './src/utils/app-constants';
 import {
     backfillItemArtworkFields,
     prefetchArtworkSource,
@@ -151,7 +144,7 @@ const flushPostSyncRefresh = () => {
                     // copies. Refilling one is a mirror read on the native
                     // reader thread, not a network hop.
                     dropCachedMediaDetailsAfterSync();
-                    await refreshHomeFromMirror({ authoritative: true });
+                    await refreshHomeFromMirror({ prune: true });
                     refreshLibraryFromMirror();
                     // Home and Library are not the only mirror-backed surface
                     // on screen. Without this, a playlist edited on another
@@ -202,9 +195,6 @@ export default function App() {
     // high-churn lives behind the hosts below.
     const serverConnection = useAuthSessionSelector((state) => state.serverConnection);
     const isOffline = useNetworkSelector((state) => state.isOffline);
-    const isHomeLoaded = useAppNavigationSelector(
-        (state) => state.homeContentState.status === 'loaded',
-    );
     const homeLoadedAt = useAppNavigationSelector((state) =>
         state.homeContentState.status === 'loaded' ? state.homeContentState.content.loadedAt : 0,
     );
@@ -233,10 +223,6 @@ export default function App() {
         restoreServersOnce();
     }, []);
 
-    // TEMPORARY DIAGNOSTIC — remove with services/mem-report.ts once the
-    // retained-heap investigation is closed.
-    useEffect(() => installMemoryReport(), []);
-
     // JS event-loop health probe: a 2s heartbeat that logs whenever it fires
     // late. "Tabs do nothing for 30 seconds while a song plays" is invisible
     // in logcat without this; with it, the freeze window and its duration are
@@ -260,6 +246,7 @@ export default function App() {
     // mirror-backed surfaces (Home, Library) and warms the cover-art cache.
     useEffect(() => {
         const uninstall = installCatalogSyncEventBridge();
+        const unwatchHome = subscribeCatalogSyncState(settleHomeAfterSync);
         const unsubscribe = subscribeCatalogSyncCompleted(() => {
             if (postSyncDebounce) {
                 clearTimeout(postSyncDebounce);
@@ -281,13 +268,13 @@ export default function App() {
                 postSyncDebounce = null;
             }
             unsubscribe();
+            unwatchHome();
             uninstall();
         };
     }, []);
 
-    // Flush a mirror refresh that was deferred while backgrounded AND
-    // re-queue stranded downloads — consolidated into one AppState listener
-    // so state changes don't tear down and re-create listeners.
+    // Back in the foreground: connectivity, the stream token, and a mirror
+    // refresh that was deferred while backgrounded — one AppState listener.
     useEffect(() => {
         const subscription = AppState.addEventListener('change', (next) => {
             if (next !== 'active') {
@@ -313,10 +300,9 @@ export default function App() {
             if (mirrorDirty) {
                 flushPostSyncRefresh();
             }
-            void resumeDownloadsOnForeground(serverConnection);
         });
         return () => subscription.remove();
-    }, [serverConnection]);
+    }, []);
 
     // Paint Home from the mirror the moment connections exist (cold launch,
     // restore, connect) — no network on this path.
@@ -326,43 +312,13 @@ export default function App() {
         }
     }, [serverConnection]);
 
-    // Follow the server's catalog-change stream while the app is in front, so
-    // an edit made on the desktop reaches the phone in seconds instead of
-    // waiting out the next 30-minute periodic sync. Purely an accelerator: it
-    // pokes the SAME one-shot sync the app's own edits do, and closes itself
-    // whenever the app is backgrounded.
-    useEffect(() => {
-        if (!serverConnection || serverConnection.type !== ServerType.SAMO) {
-            stopCatalogChangeStream();
-            return;
-        }
-        startCatalogChangeStream(serverConnection);
-        return () => stopCatalogChangeStream();
-    }, [serverConnection]);
-
-    // Library loads follow the Home load edge (the mirror is warm by then).
-    // Offline is NOT a reason to skip them — every one of these reads is served
-    // by the on-device mirror. Clearing the Library when the Wi-Fi dropped is
-    // what made offline mode look like it deleted the app's contents.
+    // Signed out: nothing may keep showing the old server's grids. (Offline is
+    // not a reason to clear them: every one is read from the on-device mirror.)
     useEffect(() => {
         if (!serverConnection) {
             resetLibraryContent();
-            return;
         }
-
-        if (!isHomeLoaded) {
-            return;
-        }
-
-        const timeout = setTimeout(
-            startLibraryRelevantLoad,
-            LIBRARY_FULL_COLLECTION_PREFETCH_DELAY_MS,
-        );
-
-        return () => {
-            clearTimeout(timeout);
-        };
-    }, [isHomeLoaded, serverConnection]);
+    }, [serverConnection]);
 
     useEffect(() => {
         if (!serverConnection || isOffline) {
@@ -434,11 +390,9 @@ export default function App() {
     useEffect(() => {
         let isMounted = true;
 
-        void loadPersistedRecentContentItems().then((items) => {
-            if (isMounted) {
-                setRecentContentItems(items);
-            }
-        });
+        void hydrateRecentContent();
+        void installPlaybackQueuePersistence();
+        void fsRemoveRetiredCaches();
 
         // Warm the home-layout hint cache so the next render can reserve the
         // live shelves' slots synchronously (cold-boot no-shift).

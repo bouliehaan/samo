@@ -118,6 +118,19 @@ export default tseslint.config(
         },
     },
     {
+        files: ['apps/android/**/*.{ts,tsx}'],
+        ignores: ['apps/android/src/services/samo-fetch.ts'],
+        rules: {
+            'no-restricted-globals': [
+                'error',
+                {
+                    message: 'It waits for ever. Use samoFetch from services/samo-fetch.',
+                    name: 'fetch',
+                },
+            ],
+        },
+    },
+    {
         files: [
             'apps/android/App.tsx',
             'apps/android/src/utils/log.ts',

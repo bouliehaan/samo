@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Handler
@@ -26,6 +27,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.CacheBitmapLoader
@@ -89,11 +92,19 @@ class SamoPlaybackService : MediaSessionService() {
     }
 
     // How much may be fetched ahead depends on the network.
-    private val networkListener: () -> Unit = {
+    private val networkListener: (Boolean) -> Unit = {
         mainHandler.post { player?.let { SamoTracks.follow(this, it) } }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // The system restarting the service after it killed the process: the
+        // queue and the app went with it, so there is nothing here to play, and
+        // going to the foreground from the background is refused on Android 12+.
+        if (intent == null && mediaSession == null) {
+            super.onStartCommand(intent, flags, startId)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         // Android 8+ contract: when a process calls startForegroundService(),
         // the service has 5 seconds to call startForeground() or the system
         // ANRs the app. We only post the silent placeholder when there's no
@@ -276,8 +287,7 @@ class SamoPlaybackService : MediaSessionService() {
             this,
             samoNetworkSourceFactory(this, httpDataSourceFactory),
         )
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
+        val extractorsFactory = SamoExtractors
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(SamoLoadErrorHandlingPolicy())
         // One tuned LoadControl for every source type (music, podcast,
@@ -399,9 +409,6 @@ class SamoPlaybackService : MediaSessionService() {
     }
 
     private fun ensureNotificationChannel() {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
-            return
-        }
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) != null) {
             return
@@ -473,4 +480,24 @@ private class SamoLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
         if (base == C.TIME_UNSET) return base
         return base.coerceAtMost(3_000L)
     }
+}
+
+/**
+ * An MP3 on the phone (a download) is seeked through an index built as it is
+ * read: exact, and quick with the bytes at hand, where the Xing table of a long
+ * VBR file lands tens of seconds off. A stream keeps the table: reading up to a
+ * deep seek over the network would take minutes (an MP3 audiobook stream is
+ * opened at the second by the server instead).
+ */
+private object SamoExtractors : ExtractorsFactory {
+    private val stream = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+    private val local = DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
+        .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+
+    override fun createExtractors() = stream.createExtractors()
+
+    override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>) =
+        (if (uri.scheme == "file" || uri.scheme == "content") local else stream)
+            .createExtractors(uri, responseHeaders)
 }

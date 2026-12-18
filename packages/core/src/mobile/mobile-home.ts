@@ -117,20 +117,6 @@ export interface MobileHomeContent {
     serverTitle: string;
 }
 
-export interface MobileHomeContentForServersInput {
-    authentication: ServerAuthenticationResult | null;
-    fetch?: SamoFetch;
-    limit?: number;
-    signal?: AbortSignal;
-}
-
-export interface MobileHomeContentInput {
-    authentication: ServerAuthenticationResult;
-    fetch?: SamoFetch;
-    limit?: number;
-    signal?: AbortSignal;
-}
-
 /** One sleeve in a hero's fan — resolved like any tile's artwork. */
 export interface MobileHomeHeroSleeve {
     artworkImageId?: string;
@@ -292,15 +278,9 @@ export interface MobileHomeSectionError {
     sectionId: MobileHomeSectionId;
 }
 
-const DEFAULT_HOME_LIMIT = 12;
-
 const getErrorMessage = (error: unknown) => {
     return error instanceof Error ? error.message : 'Request failed';
 };
-
-export const getMobileHomeContentErrorMessage = getErrorMessage;
-
-const hasItems = (section: MobileHomeSection) => section.items.length > 0;
 
 const formatSamoArtists = (artists: Array<{ name?: string }> | undefined): string | undefined => {
     if (!artists || artists.length === 0) return undefined;
@@ -905,20 +885,6 @@ const samoProgrammedRadioToHomeItem = (
     };
 };
 
-const settledOrEmpty = <T>(result: PromiseSettledResult<T[]>): T[] =>
-    result.status === 'fulfilled' ? result.value : [];
-
-const sortHomeItemsByAddedAt = (items: MobileHomeItem[]): MobileHomeItem[] => {
-    return [...items].sort((left, right) => {
-        const leftAdded = left.addedAt ?? -Infinity;
-        const rightAdded = right.addedAt ?? -Infinity;
-        if (leftAdded !== rightAdded) {
-            return rightAdded - leftAdded;
-        }
-        return left.title.localeCompare(right.title);
-    });
-};
-
 export const sortMobileHomeItemsByPlayCount = (items: MobileHomeItem[]): MobileHomeItem[] =>
     items
         .map((item, index) => ({ index, item }))
@@ -1033,6 +999,8 @@ const loadSamoDiscoveryHomeItems = async (
     return buildMobileDiscoveryQueue(pool, SAMO_DISCOVERY_DISPLAY_LIMIT);
 };
 
+/** The newest episodes. Throws when the server could not say, so a caller can
+ *  keep the shelf it has instead of taking "no answer" for "nothing new". */
 export const loadMobilePodcastFeedForServers = async ({
     authentication,
     fetch: fetcher,
@@ -1040,24 +1008,17 @@ export const loadMobilePodcastFeedForServers = async ({
     authentication: ServerAuthenticationResult | null;
     fetch?: SamoFetch;
 }): Promise<MobileHomeItem[]> => {
-    const request = getFetch(fetcher);
-    const items: MobileHomeItem[] = [];
-
-    if (authentication && authentication.type === ServerType.SAMO) {
-        try {
-            const source = getMobileContentSource(authentication);
-            const streamToken = await resolveSamoStreamToken(authentication, request);
-            const feedItems = await loadSamoPodcastFeedHomeItems(
-                authentication,
-                request,
-                streamToken,
-                source,
-            );
-            items.push(...feedItems);
-        } catch {
-            // Podcast feed is best-effort.
-        }
+    if (!authentication || authentication.type !== ServerType.SAMO) {
+        return [];
     }
+
+    const request = getFetch(fetcher);
+    const items = await loadSamoPodcastFeedHomeItems(
+        authentication,
+        request,
+        await resolveSamoStreamToken(authentication, request),
+        getMobileContentSource(authentication),
+    );
 
     return items
         .sort((left, right) => (right.addedAt ?? 0) - (left.addedAt ?? 0))
@@ -1082,7 +1043,7 @@ export interface MobileRadioLoadResult {
      * other returns is a reachable server with a bad route, and the items that
      * did arrive are worth showing without an alarm over them.
      */
-    error?: string;
+    error?: unknown;
     items: MobileHomeItem[];
 }
 
@@ -1154,14 +1115,14 @@ export const loadMobileRadioForServers = async ({
             internetResult.status === 'rejected' &&
             programmedResult.status === 'rejected'
         ) {
-            return { error: getErrorMessage(programmedResult.reason), items };
+            return { error: programmedResult.reason, items };
         }
     } catch (error) {
         // Not the station requests — those are settled above and never throw
         // here. This is the surrounding setup giving out, which leaves the
         // same result: nothing was read, and the caller should not be told the
         // server has no stations.
-        return { error: getErrorMessage(error), items };
+        return { error, items };
     }
 
     return { items };
@@ -1293,350 +1254,17 @@ export const loadMobileDiscoveryForServers = async ({
     authentication: ServerAuthenticationResult | null;
     fetch?: SamoFetch;
 }): Promise<MobileHomeItem[]> => {
+    if (!authentication || authentication.type !== ServerType.SAMO) {
+        return [];
+    }
+
     const request = getFetch(fetcher);
-    const items: MobileHomeItem[] = [];
-
-    if (authentication && authentication.type === ServerType.SAMO) {
-        try {
-            const source = getMobileContentSource(authentication);
-            const streamToken = await resolveSamoStreamToken(authentication, request);
-            const discoveryItems = await loadSamoDiscoveryHomeItems(
-                authentication,
-                request,
-                streamToken,
-                source,
-            );
-            items.push(...discoveryItems);
-        } catch {
-            // Discovery is best-effort; other home sections should still load.
-        }
-    }
-
-    return items;
-};
-
-const loadSamoRecentlyAddedHomeItems = async (
-    authentication: ServerAuthenticationResult,
-    fetcher: SamoFetch,
-    streamToken: string | undefined,
-    source: MobileContentSource,
-    limit: number,
-): Promise<MobileHomeItem[]> => {
-    const [catalogResult, browseAlbumsResult, audiobooksResult, podcastsResult] =
-        await Promise.allSettled([
-            listSamoCatalogRecentlyAdded(fetcher, authentication, { limit: limit * 2 }),
-            getSamoMusicBrowse(fetcher, authentication, 'recently-added', { limit: limit * 2 }),
-            listSamoAudiobooks(fetcher, authentication, { limit: 300 }),
-            listSamoPodcasts(fetcher, authentication, { limit: 300 }),
-        ]);
-
-    const albumById = new Map<string, MobileHomeItem>();
-    if (browseAlbumsResult.status === 'fulfilled') {
-        for (const album of samoItemsOf(
-            browseAlbumsResult.value.albums as SamoPaginatedResponse<SamoMusicAlbum>,
-        )) {
-            const item = samoAlbumToHomeItem(authentication, album, streamToken, source);
-            if (item) {
-                albumById.set(album.id, item);
-            }
-        }
-    }
-
-    const audiobookById = new Map<string, MobileHomeItem>();
-    if (audiobooksResult.status === 'fulfilled') {
-        for (const audiobook of samoItemsOf(audiobooksResult.value)) {
-            const item = samoAudiobookToHomeItem(authentication, audiobook, streamToken, source);
-            if (item) {
-                audiobookById.set(audiobook.id, item);
-            }
-        }
-    }
-
-    const podcastById = new Map<string, MobileHomeItem>();
-    if (podcastsResult.status === 'fulfilled') {
-        for (const podcast of samoItemsOf(podcastsResult.value)) {
-            const item = samoPodcastToHomeItem(authentication, podcast, streamToken, source);
-            if (item) {
-                podcastById.set(podcast.id, item);
-            }
-        }
-    }
-
-    if (catalogResult.status !== 'fulfilled') {
-        return sortHomeItemsByAddedAt([
-            ...albumById.values(),
-            ...audiobookById.values(),
-            ...podcastById.values(),
-        ]).slice(0, limit);
-    }
-
-    const resolveCatalogEntry = (entry: SamoRecentlyAddedEntry): MobileHomeItem | null => {
-        switch (entry.kind) {
-            case 'audiobook':
-                return audiobookById.get(entry.id) ?? null;
-            case 'music-album':
-                return albumById.get(entry.id) ?? null;
-            case 'podcast':
-                return podcastById.get(entry.id) ?? null;
-            default:
-                return null;
-        }
-    };
-
-    const ordered: MobileHomeItem[] = [];
-    const seen = new Set<string>();
-
-    for (const entry of catalogResult.value.items) {
-        const item = resolveCatalogEntry(entry);
-        if (!item) {
-            continue;
-        }
-        const key = `${item.type}:${item.id}`;
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        ordered.push({
-            ...item,
-            addedAt: toEpochMs(entry.addedAt) ?? item.addedAt,
-        });
-        if (ordered.length >= limit) {
-            break;
-        }
-    }
-
-    if (ordered.length >= limit) {
-        return ordered;
-    }
-
-    for (const item of sortHomeItemsByAddedAt([
-        ...albumById.values(),
-        ...audiobookById.values(),
-        ...podcastById.values(),
-    ])) {
-        const key = `${item.type}:${item.id}`;
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        ordered.push(item);
-        if (ordered.length >= limit) {
-            break;
-        }
-    }
-
-    return ordered;
-};
-
-const loadSamoHomeContent = async (
-    authentication: ServerAuthenticationResult,
-    fetcher: SamoFetch,
-    limit: number,
-    signal?: AbortSignal,
-): Promise<MobileHomeContent> => {
-    const source = getMobileContentSource(authentication);
-    const streamToken = await resolveSamoStreamToken(authentication, fetcher);
-    const playCountListQuery = {
-        direction: 'desc' as const,
-        limit,
-        sort: 'playCount' as const,
-    };
-
-    // -----------------------------------------------------------------------
-    // Tier 1 — above-the-fold: what the user sees first (~3 concurrent calls)
-    // -----------------------------------------------------------------------
-    const [recentlyAddedResult, topAlbumsResult, topArtistsResult] = await Promise.allSettled([
-        loadSamoRecentlyAddedHomeItems(authentication, fetcher, streamToken, source, limit),
-        listSamoMusicAlbums(fetcher, authentication, playCountListQuery).then((body) =>
-            samoItemsOf(body).flatMap((album) => {
-                const item = samoAlbumToHomeItem(authentication, album, streamToken, source);
-                return item ? [item] : [];
-            }),
-        ),
-        listSamoMusicArtists(fetcher, authentication, playCountListQuery).then((body) =>
-            samoItemsOf(body).flatMap((artist) => {
-                const item = samoArtistToHomeItem(authentication, artist, streamToken, source);
-                return item ? [item] : [];
-            }),
-        ),
-    ]);
-
-    // Bail early if the caller cancelled (e.g. user switched servers).
-    if (signal?.aborted) {
-        throw new Error('loadSamoHomeContent aborted');
-    }
-
-    // -----------------------------------------------------------------------
-    // Tier 2 — mid-screen sections (~4 concurrent calls)
-    // -----------------------------------------------------------------------
-    const [playlistsResult, heroesResult, audiobooksResult, discoveryResult] =
-        await Promise.allSettled([
-            listSamoMusicPlaylists(fetcher, authentication, { limit: 200 }).then((body) =>
-                sortHomeItemsByLastPlayed(
-                    samoItemsOf(body).flatMap((playlist) => {
-                        const item = samoPlaylistToHomeItem(
-                            authentication,
-                            playlist,
-                            streamToken,
-                            source,
-                        );
-                        return item ? [item] : [];
-                    }),
-                ).slice(0, limit),
-            ),
-            loadMobileHomeHeroesForServers({ authentication, fetch: fetcher }),
-            listSamoAudiobooks(fetcher, authentication, { limit }).then((body) =>
-                samoItemsOf(body).flatMap((audiobook) => {
-                    const item = samoAudiobookToHomeItem(
-                        authentication,
-                        audiobook,
-                        streamToken,
-                        source,
-                    );
-                    return item ? [item] : [];
-                }),
-            ),
-            loadSamoDiscoveryHomeItems(authentication, fetcher, streamToken, source),
-        ]);
-
-    if (signal?.aborted) {
-        throw new Error('loadSamoHomeContent aborted');
-    }
-
-    // -----------------------------------------------------------------------
-    // Tier 3 — off-screen content (~4 concurrent calls)
-    // -----------------------------------------------------------------------
-    const [
-        podcastFeedResult,
-        podcastsResult,
-        channelResult,
-        internetRadioResult,
-        programmedRadioResult,
-    ] = await Promise.allSettled([
-        loadSamoPodcastFeedHomeItems(authentication, fetcher, streamToken, source),
-        listSamoPodcasts(fetcher, authentication, { limit }).then((body) =>
-            samoItemsOf(body).flatMap((podcast) => {
-                const item = samoPodcastToHomeItem(authentication, podcast, streamToken, source);
-                return item ? [item] : [];
-            }),
-        ),
-        listSamoChannels(fetcher, authentication).then((channels) =>
-            channels.flatMap((channel) => {
-                const item = samoChannelToHomeItem(authentication, channel, streamToken, source);
-                return item ? [item] : [];
-            }),
-        ),
-        listSamoInternetRadioStations(fetcher, authentication, { limit }).then((body) =>
-            samoItemsOf(body).flatMap((station) => {
-                const item = samoInternetRadioToHomeItem(
-                    authentication,
-                    station,
-                    streamToken,
-                    source,
-                );
-                return item ? [item] : [];
-            }),
-        ),
-        listSamoProgrammedRadioStations(fetcher, authentication, { limit }).then((body) =>
-            samoItemsOf(body).flatMap((station) => {
-                const item = samoProgrammedRadioToHomeItem(
-                    authentication,
-                    station,
-                    streamToken,
-                    source,
-                );
-                return item ? [item] : [];
-            }),
-        ),
-    ]);
-
-    const errors: MobileHomeSectionError[] = [];
-    const pushError = (result: PromiseSettledResult<unknown>, sectionId: MobileHomeSectionId) => {
-        if (result.status === 'rejected') {
-            errors.push({
-                message: getErrorMessage(result.reason),
-                sectionId,
-            });
-        }
-    };
-    pushError(recentlyAddedResult, MobileHomeSectionId.RECENTLY_ADDED);
-    pushError(topArtistsResult, MobileHomeSectionId.FAVORITE_ARTISTS);
-    pushError(topAlbumsResult, MobileHomeSectionId.FAVORITE_ALBUMS);
-    pushError(discoveryResult, MobileHomeSectionId.DISCOVER);
-    pushError(podcastFeedResult, MobileHomeSectionId.PODCAST_FEED);
-    pushError(playlistsResult, MobileHomeSectionId.PLAYLISTS);
-    pushError(heroesResult, MobileHomeSectionId.HEROES);
-    pushError(audiobooksResult, MobileHomeSectionId.AUDIOBOOKS);
-    pushError(podcastsResult, MobileHomeSectionId.PODCASTS);
-    pushError(channelResult, MobileHomeSectionId.RADIO);
-    pushError(internetRadioResult, MobileHomeSectionId.RADIO);
-    pushError(programmedRadioResult, MobileHomeSectionId.RADIO);
-
-    const radioItems = [
-        ...settledOrEmpty(channelResult),
-        ...settledOrEmpty(programmedRadioResult),
-        ...settledOrEmpty(internetRadioResult),
-    ];
-
-    const sections: MobileHomeSection[] = [
-        {
-            id: MobileHomeSectionId.RECENTLY_ADDED,
-            items: settledOrEmpty(recentlyAddedResult),
-            title: 'Recently Added',
-        },
-        {
-            id: MobileHomeSectionId.FAVORITE_ALBUMS,
-            items: sortMobileHomeItemsByPlayCount(settledOrEmpty(topAlbumsResult)).slice(0, limit),
-            title: 'Favorite Albums',
-        },
-        {
-            id: MobileHomeSectionId.FAVORITE_ARTISTS,
-            items: sortMobileHomeItemsByPlayCount(settledOrEmpty(topArtistsResult)).slice(0, limit),
-            title: 'Favorite Artists',
-        },
-        {
-            id: MobileHomeSectionId.DISCOVER,
-            items: settledOrEmpty(discoveryResult),
-            title: 'Discover',
-        },
-        {
-            id: MobileHomeSectionId.PODCAST_FEED,
-            items: settledOrEmpty(podcastFeedResult),
-            title: 'Podcast Feed',
-        },
-        {
-            id: MobileHomeSectionId.AUDIOBOOKS,
-            items: settledOrEmpty(audiobooksResult),
-            title: 'Audiobooks',
-        },
-        {
-            id: MobileHomeSectionId.PODCASTS,
-            items: settledOrEmpty(podcastsResult),
-            title: 'Podcasts',
-        },
-        {
-            id: MobileHomeSectionId.PLAYLISTS,
-            items: settledOrEmpty(playlistsResult),
-            title: 'Playlists',
-        },
-        {
-            id: MobileHomeSectionId.HEROES,
-            items: settledOrEmpty(heroesResult),
-            title: '',
-        },
-        {
-            id: MobileHomeSectionId.RADIO,
-            items: radioItems,
-            title: 'Radio',
-        },
-    ].filter(hasItems);
-
-    return {
-        errors,
-        loadedAt: Date.now(),
-        sections,
-        serverTitle: authentication.title,
-    };
+    return loadSamoDiscoveryHomeItems(
+        authentication,
+        request,
+        await resolveSamoStreamToken(authentication, request),
+        getMobileContentSource(authentication),
+    );
 };
 
 const SAMO_FULL_COLLECTION_LIMIT = 500;
@@ -1754,137 +1382,9 @@ const loadSamoFullCollection = async (
     }
 };
 
-const loadSamoLibraryRelevantItems = async (
-    authentication: ServerAuthenticationResult,
-    fetcher: SamoFetch,
-): Promise<MobileHomeItem[]> => {
-    const source = getMobileContentSource(authentication);
-    const streamToken = await resolveSamoStreamToken(authentication, fetcher);
-
-    const buckets = await Promise.allSettled([
-        getSamoMusicBrowse(fetcher, authentication, 'recently-added', { limit: 80 }).then((body) =>
-            samoItemsOf(body.albums as SamoPaginatedResponse<SamoMusicAlbum>),
-        ),
-        getSamoMusicBrowse(fetcher, authentication, 'recently-added', { limit: 80 }).then((body) =>
-            samoItemsOf(body.artists as SamoPaginatedResponse<SamoMusicArtist>),
-        ),
-        getSamoMusicBrowse(fetcher, authentication, 'recently-played', { limit: 80 }).then((body) =>
-            samoItemsOf(body.albums as SamoPaginatedResponse<SamoMusicAlbum>),
-        ),
-        getSamoMusicBrowse(fetcher, authentication, 'recently-played', { limit: 80 }).then((body) =>
-            samoItemsOf(body.artists as SamoPaginatedResponse<SamoMusicArtist>),
-        ),
-        getSamoMusicBrowse(fetcher, authentication, 'favorites', { limit: 80 }).then((body) =>
-            samoItemsOf(body.albums as SamoPaginatedResponse<SamoMusicAlbum>),
-        ),
-        getSamoMusicBrowse(fetcher, authentication, 'favorites', { limit: 80 }).then((body) =>
-            samoItemsOf(body.artists as SamoPaginatedResponse<SamoMusicArtist>),
-        ),
-        listSamoMusicArtists(fetcher, authentication, {
-            direction: 'desc',
-            limit: 80,
-            sort: 'recent',
-        }).then((body) => samoItemsOf(body)),
-        listSamoMusicPlaylists(fetcher, authentication, { limit: 80 }).then((body) =>
-            samoItemsOf(body),
-        ),
-        listSamoAudiobooks(fetcher, authentication, { limit: 80 }).then((body) =>
-            samoItemsOf(body),
-        ),
-        listSamoPodcasts(fetcher, authentication, { limit: 80 }).then((body) => samoItemsOf(body)),
-        listSamoInternetRadioStations(fetcher, authentication, { limit: 40 }).then((body) =>
-            samoItemsOf(body),
-        ),
-    ]);
-
-    const seen = new Set<string>();
-    const items: MobileHomeItem[] = [];
-
-    const push = (item: MobileHomeItem | null) => {
-        if (!item) return;
-        const key = `${item.type}:${item.id}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        items.push(item);
-    };
-
-    if (buckets[0].status === 'fulfilled') {
-        for (const album of buckets[0].value as SamoMusicAlbum[]) {
-            push(samoAlbumToHomeItem(authentication, album, streamToken, source));
-        }
-    }
-    if (buckets[1].status === 'fulfilled') {
-        for (const artist of buckets[1].value as SamoMusicArtist[]) {
-            push(samoArtistToHomeItem(authentication, artist, streamToken, source));
-        }
-    }
-    if (buckets[2].status === 'fulfilled') {
-        for (const album of buckets[2].value as SamoMusicAlbum[]) {
-            push(samoAlbumToHomeItem(authentication, album, streamToken, source));
-        }
-    }
-    if (buckets[3].status === 'fulfilled') {
-        for (const artist of buckets[3].value as SamoMusicArtist[]) {
-            push(samoArtistToHomeItem(authentication, artist, streamToken, source));
-        }
-    }
-    if (buckets[4].status === 'fulfilled') {
-        for (const album of buckets[4].value as SamoMusicAlbum[]) {
-            push(samoAlbumToHomeItem(authentication, album, streamToken, source));
-        }
-    }
-    if (buckets[5].status === 'fulfilled') {
-        for (const artist of buckets[5].value as SamoMusicArtist[]) {
-            push(samoArtistToHomeItem(authentication, artist, streamToken, source));
-        }
-    }
-    if (buckets[6].status === 'fulfilled') {
-        for (const artist of buckets[6].value as SamoMusicArtist[]) {
-            push(samoArtistToHomeItem(authentication, artist, streamToken, source));
-        }
-    }
-    if (buckets[7].status === 'fulfilled') {
-        for (const playlist of buckets[7].value as SamoMusicPlaylist[]) {
-            push(samoPlaylistToHomeItem(authentication, playlist, streamToken, source));
-        }
-    }
-    if (buckets[8].status === 'fulfilled') {
-        for (const audiobook of buckets[8].value as SamoAudiobook[]) {
-            push(samoAudiobookToHomeItem(authentication, audiobook, streamToken, source));
-        }
-    }
-    if (buckets[9].status === 'fulfilled') {
-        for (const podcast of buckets[9].value as SamoPodcast[]) {
-            push(samoPodcastToHomeItem(authentication, podcast, streamToken, source));
-        }
-    }
-    if (buckets[10].status === 'fulfilled') {
-        for (const station of buckets[10].value as SamoInternetRadioStation[]) {
-            push(samoInternetRadioToHomeItem(authentication, station, streamToken, source));
-        }
-    }
-
-    return items.slice(0, LIBRARY_RELEVANT_MAX_ITEMS);
-};
-
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
-
-export const loadMobileHomeContent = async ({
-    authentication,
-    fetch: fetcher,
-    limit = DEFAULT_HOME_LIMIT,
-    signal,
-}: MobileHomeContentInput): Promise<MobileHomeContent> => {
-    const request = getFetch(fetcher);
-
-    if (authentication.type === ServerType.SAMO) {
-        return loadSamoHomeContent(authentication, request, limit, signal);
-    }
-
-    throw new Error('Home content is not wired for this server type');
-};
 
 export type MobileFullCollectionVariant = 'album' | 'artist' | 'audiobook' | 'playlist' | 'podcast';
 
@@ -1948,40 +1448,6 @@ export const loadMobileFullCollection = async ({
     }
 };
 
-export const loadMobileHomeContentForServers = async ({
-    authentication,
-    fetch: fetcher,
-    limit = DEFAULT_HOME_LIMIT,
-}: MobileHomeContentForServersInput): Promise<MobileHomeContent> => {
-    const loadedAt = Date.now();
-
-    if (!authentication) {
-        return {
-            errors: [],
-            loadedAt,
-            sections: [],
-            serverTitle: '',
-        };
-    }
-
-    const request = getFetch(fetcher);
-    try {
-        const content = await loadMobileHomeContent({
-            authentication,
-            fetch: request,
-            limit,
-        });
-        return {
-            errors: content.errors,
-            loadedAt,
-            sections: content.sections.filter(hasItems),
-            serverTitle: authentication.title,
-        };
-    } catch (error) {
-        throw new Error(`${authentication.title}: ${getErrorMessage(error)}`);
-    }
-};
-
 /** Server-backed recently played rows for cross-client recents merge (Android home). */
 export const loadSamoRecentlyPlayedHomeItems = async (
     authentication: ServerAuthenticationResult,
@@ -2019,67 +1485,4 @@ export const loadSamoRecentlyPlayedHomeItems = async (
     }
 
     return sortHomeItemsByLastPlayed(items).slice(0, limit);
-};
-
-/** Target size for the Library "Relevant" catalog — fast to load, feels personal. */
-export const LIBRARY_RELEVANT_MAX_ITEMS = 300;
-
-export interface MobileLibraryRelevantContent {
-    errors: string[];
-    items: MobileHomeItem[];
-    loadedAt: number;
-}
-
-export interface MobileLibraryRelevantContentForServersInput {
-    authentication: ServerAuthenticationResult | null;
-    fetch?: SamoFetch;
-    maxItems?: number;
-}
-
-const loadMobileLibraryRelevantContent = async ({
-    authentication,
-    fetch: fetcher,
-}: {
-    authentication: ServerAuthenticationResult;
-    fetch?: SamoFetch;
-}): Promise<MobileHomeItem[]> => {
-    const request = getFetch(fetcher);
-
-    if (authentication.type === ServerType.SAMO) {
-        return loadSamoLibraryRelevantItems(authentication, request);
-    }
-
-    return [];
-};
-
-/**
- * Build the Library "Relevant" catalog: server-side recency signals (recent /
- * frequent / newest albums, favorites, playlists, radio, ABS recents) merged
- * across every connected server, capped for a fast first paint.
- */
-export const loadMobileLibraryRelevantContentForServers = async ({
-    authentication,
-    fetch: fetcher,
-    maxItems = LIBRARY_RELEVANT_MAX_ITEMS,
-}: MobileLibraryRelevantContentForServersInput): Promise<MobileLibraryRelevantContent> => {
-    const loadedAt = Date.now();
-
-    if (!authentication) {
-        return { errors: [], items: [], loadedAt };
-    }
-
-    try {
-        const items = await loadMobileLibraryRelevantContent({ authentication, fetch: fetcher });
-        return {
-            errors: [],
-            items: items.slice(0, maxItems),
-            loadedAt,
-        };
-    } catch (error) {
-        return {
-            errors: [`${authentication.title}: ${getErrorMessage(error)}`],
-            items: [],
-            loadedAt,
-        };
-    }
 };

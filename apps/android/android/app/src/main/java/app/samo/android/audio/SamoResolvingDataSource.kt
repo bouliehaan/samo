@@ -25,16 +25,17 @@ import androidx.media3.datasource.ResolvingDataSource
  *   - an error-retry re-opens the source, which re-enters this resolver and
  *     mints again — so a transient auth/network failure self-heals.
  *
- * Scoped to discrete-file Samo tracks: music (`/music/tracks/.../stream`) and
- * podcast episodes (`/podcasts/episodes/.../stream`). Audiobook (often HLS with
- * many per-segment requests), radio, and offline file URIs pass through
- * untouched so this can't regress the long-form / streaming paths.
+ * Scoped to discrete-file Samo streams: music (`/music/tracks/.../stream`),
+ * podcast episodes (`/podcasts/episodes/.../stream`) and audiobook files
+ * (`/audiobooks/.../stream`, one file served with Range: a seek or a retry
+ * hours into a book re-opens it, long after the token it started with died).
+ * Radio and offline file URIs pass through untouched.
  */
 @UnstableApi
 internal object SamoResolvingDataSource {
     private const val TAG = "SamoResolvingDS"
 
-    /** Wrap [upstream] so each music track gets a freshly-minted token at load. */
+    /** Wrap [upstream] so each stream gets a freshly-minted token at each open. */
     fun wrap(context: Context, upstream: DataSource.Factory): DataSource.Factory {
         val appContext = context.applicationContext
         return ResolvingDataSource.Factory(upstream) { dataSpec: DataSpec ->
@@ -44,7 +45,11 @@ internal object SamoResolvingDataSource {
 
     private fun isResolvableTrackUri(uri: String): Boolean =
         SamoNativeStreamUrl.isSamoStreamUrl(uri) &&
-            (uri.contains("/music/tracks/") || uri.contains("/podcasts/episodes/"))
+            (
+                uri.contains("/music/tracks/") ||
+                    uri.contains("/podcasts/episodes/") ||
+                    (uri.contains("/audiobooks/") && Uri.parse(uri).path?.endsWith("/stream") == true)
+                )
 
     private fun resolve(context: Context, dataSpec: DataSpec): DataSpec {
         val uri = dataSpec.uri.toString()

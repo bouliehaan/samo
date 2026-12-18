@@ -21,6 +21,7 @@ import {
 } from '../state/app-session';
 import { getAuthSession } from '../state/auth-session';
 import { setContextMenuFeedback } from '../state/media-overlays';
+import { describeError } from '../utils/error-message';
 
 export const getFavoriteKeyForItem = (item: AndroidRecentContentSourceItem): string =>
     getRecentContentItemKey(item);
@@ -95,7 +96,7 @@ export const handleToggleFavoriteForTrack = async (
         await setSamoMusicFavorite(auth, 'music-track', track.id, next);
     } catch (error) {
         upsertFavoriteKey(key, isFavoritedNow);
-        setContextMenuFeedback(error instanceof Error ? error.message : 'Favorite failed');
+        setContextMenuFeedback(describeError(error, 'Favorite failed'));
     }
 };
 
@@ -122,7 +123,7 @@ export const handleToggleFavoriteForItem = async (
             } catch (error) {
                 upsertFavoriteKey(key, isFavoritedNow);
                 setContextMenuFeedback(
-                    error instanceof Error ? error.message : 'Favorite failed',
+                    describeError(error, 'Favorite failed'),
                 );
             }
             return;
@@ -131,6 +132,6 @@ export const handleToggleFavoriteForItem = async (
         const wasFavorited = await persistLocalFavoriteToggle(item);
         setContextMenuFeedback(wasFavorited ? 'Added to Favorites' : 'Removed from Favorites');
     } catch (error) {
-        setContextMenuFeedback(error instanceof Error ? error.message : 'Favorite failed');
+        setContextMenuFeedback(describeError(error, 'Favorite failed'));
     }
 };

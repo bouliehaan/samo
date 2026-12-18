@@ -3,8 +3,6 @@ package app.samo.android.audio
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import okhttp3.Request
 import org.json.JSONObject
@@ -12,18 +10,24 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Which of a server's addresses, home or remote, answers from where the phone
- * is now. Decided here and not by the app's screens, because the phone changes
- * networks in a pocket with the screen off, when no JavaScript runs.
+ * is now. Decided here and nowhere else: the phone changes networks in a pocket
+ * with the screen off, when no JavaScript runs, and the screens follow along
+ * when there are any ([SamoNetworkStatusModule]).
  */
 internal object SamoServerAddress {
     private const val TAG = "SamoServerAddress"
 
     /** The address asked first gets this much longer when another has answered. */
     private const val PREFERRED_GRACE_MS = 800L
-    private const val PROBE_MS = 3_000L
+
+    /** How long to believe in an address that says nothing. Only a server that is
+     *  nowhere takes this long, and a weak signal can need most of it: giving up
+     *  sooner put the app offline on a connection that was merely slow. */
+    private const val PROBE_MS = 8_000L
     private const val MIN_RECHECK_MS = 3_000L
 
     private val probes = Executors.newCachedThreadPool { Thread(it, "samo-address-probe") }
@@ -35,44 +39,47 @@ internal object SamoServerAddress {
         .build()
 
     private var checkedAt = 0L
-    private var answered = false
-    private var monitor: SamoNetworkMonitor? = null
-    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    /** What was asked last: an answer says nothing of an address added since. */
+    private var asked = emptyList<Set<String>>()
+    @Volatile private var answered = false
+    private val watching = AtomicBoolean()
+    private val listeners = CopyOnWriteArraySet<(answered: Boolean) -> Unit>()
 
     /** True once an address has been chosen on the network the phone is on now. */
     @Volatile var isCurrent = false
         private set
 
     /** Follows the phone from network to network, for as long as the process lives. */
-    @Synchronized
     fun watch(context: Context) {
-        if (monitor != null) return
+        if (!watching.compareAndSet(false, true)) return
         val app = context.applicationContext
-        monitor = SamoNetworkMonitor(app, Handler(Looper.getMainLooper())).also {
-            it.addListener { networkChanged(app) }
-            it.start()
+        SamoNetworkMonitor.onChange(app) {
+            isCurrent = false
+            changes.execute {
+                val found = ask(app)
+                SamoTracks.store(app).networkChanged()
+                SamoDownloads.resume(app)
+                tell(found)
+            }
         }
     }
 
-    /** [listener] runs, on a background thread, after the phone has moved to
-     *  another network and the address to use there has been settled. */
-    fun addListener(listener: () -> Unit) {
+    /** [listener] runs on a background thread each time the addresses have been
+     *  asked: because the phone changed networks, or because something found the
+     *  server gone. */
+    fun addListener(listener: (answered: Boolean) -> Unit) {
         listeners.add(listener)
     }
 
-    fun removeListener(listener: () -> Unit) {
+    fun removeListener(listener: (answered: Boolean) -> Unit) {
         listeners.remove(listener)
     }
 
-    private fun networkChanged(app: Context) {
-        isCurrent = false
-        changes.execute {
-            synchronized(this) { checkedAt = 0L }
-            recheck(app)
-            SamoTracks.store(app).networkChanged()
-            SamoDownloads.resume(app)
-            listeners.forEach { it() }
-        }
+    /** [recheck] from a thread that may not wait for it. */
+    fun recheckLater(context: Context, done: (answered: Boolean) -> Unit) {
+        val app = context.applicationContext
+        changes.execute { done(recheck(app)) }
     }
 
     /**
@@ -81,24 +88,40 @@ internal object SamoServerAddress {
      * the server unreachable arrive in bunches, so one answer serves them all for
      * a moment.
      */
-    @Synchronized
     fun recheck(context: Context): Boolean {
-        val now = System.nanoTime() / 1_000_000
-        if (checkedAt != 0L && now - checkedAt < MIN_RECHECK_MS) return answered
-        answered = false
-        for (connection in SamoAuthMirror.loadSamo(context)) {
-            val ordered = order(connection.addresses.ifEmpty { listOf(connection.url) }, isOnCellular(context))
-            val index = firstAnswering(ordered.map { url -> { answers(url, connection.serverId) } })
-            if (index < 0) continue
-            answered = true
-            isCurrent = true
-            if (ordered[index] != connection.url) {
-                Log.i(TAG, "server is now reached at its ${if (ordered[index] == connection.addresses[0]) "home" else "remote"} address")
-                SamoAuthMirror.moveTo(context, connection, ordered[index])
-            }
-        }
-        checkedAt = System.nanoTime() / 1_000_000
+        val app = context.applicationContext
+        val found = synchronized(this) {
+            val justAsked = checkedAt != 0L && now() - checkedAt < MIN_RECHECK_MS
+            if (justAsked && asked == addressesOf(app)) null else ask(app)
+        } ?: return answered
+        tell(found)
+        return found
+    }
+
+    @Synchronized
+    private fun ask(app: Context): Boolean {
+        asked = addressesOf(app)
+        answered = SamoAuthMirror.loadSamo(app).count { choose(app, it) } > 0
+        checkedAt = now()
         return answered
+    }
+
+    private fun addressesOf(app: Context) = SamoAuthMirror.loadSamo(app).map { it.everyAddress.toSet() }
+
+    private fun tell(found: Boolean) = listeners.forEach { it(found) }
+
+    private fun now() = System.nanoTime() / 1_000_000
+
+    private fun choose(app: Context, connection: SamoAuthMirror.Connection): Boolean {
+        val ordered = order(connection.addresses.ifEmpty { listOf(connection.url) }, isOnCellular(app))
+        val index = firstAnswering(ordered.map { url -> { answers(url, connection.serverId) } })
+        if (index < 0) return false
+        isCurrent = true
+        if (ordered[index] != connection.url) {
+            Log.i(TAG, "server is now reached at its ${if (ordered[index] == connection.addresses[0]) "home" else "remote"} address")
+            SamoAuthMirror.moveTo(app, connection, ordered[index])
+        }
+        return true
     }
 
     /** [addresses] is home first. Home cannot be reached over cellular. */
@@ -106,25 +129,26 @@ internal object SamoServerAddress {
         if (onCellular) addresses.reversed() else addresses
 
     /** Runs [checks] together. The earliest in the list that says yes wins, but
-     *  is not waited for long once a later one has. -1 when none does. */
-    internal fun firstAnswering(checks: List<() -> Boolean>, graceMs: Long = PREFERRED_GRACE_MS): Int {
+     *  is not waited for long once a later one has. -1 when none does, or none
+     *  has within [limitMs]: looking a name up can outlast every timeout. */
+    internal fun firstAnswering(
+        checks: List<() -> Boolean>,
+        graceMs: Long = PREFERRED_GRACE_MS,
+        limitMs: Long = PROBE_MS + 500,
+    ): Int {
         val running = ExecutorCompletionService<Pair<Int, Boolean>>(probes)
         checks.forEachIndexed { index, check ->
             running.submit { index to runCatching(check).getOrDefault(false) }
         }
         val open = checks.indices.toMutableSet()
         var best = -1
-        var deadline = 0L
+        var deadline = System.nanoTime() + limitMs * 1_000_000
         while (open.isNotEmpty() && (best < 0 || open.any { it < best })) {
-            val done = if (best < 0) {
-                running.take()
-            } else {
-                running.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break
-            }
+            val done = running.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break
             val (index, yes) = done.get()
             open.remove(index)
             if (yes && (best < 0 || index < best)) {
-                if (best < 0) deadline = System.nanoTime() + graceMs * 1_000_000
+                if (best < 0) deadline = minOf(deadline, System.nanoTime() + graceMs * 1_000_000)
                 best = index
             }
         }

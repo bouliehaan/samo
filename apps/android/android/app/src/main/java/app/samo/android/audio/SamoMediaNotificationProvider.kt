@@ -134,7 +134,11 @@ class SamoMediaNotificationProvider(
         val cached = artworkKey?.let { artworkCache[it] }
         val title = metadata.title?.toString().orEmpty()
         val artist = metadata.artist?.toString().orEmpty()
-        val isPlaying = player.playWhenReady && player.playbackState != Player.STATE_IDLE
+        // At the end of the queue the player still "wants to play": the button
+        // has to offer Play, which starts it again, not a Pause that does nothing.
+        val isPlaying = player.playWhenReady &&
+            player.playbackState != Player.STATE_IDLE &&
+            player.playbackState != Player.STATE_ENDED
 
         val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
             // Android requires every notification to carry a smallIcon in the

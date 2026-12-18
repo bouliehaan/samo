@@ -17,6 +17,7 @@ import kotlinx.coroutines.channels.Channel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Callable
@@ -329,8 +330,9 @@ internal object SamoDownloads {
     // what moved since.
     private var lastNotified: Map<String, Entry> = emptyMap()
 
-    /** Rows a transfer is working on right now. */
-    private val active = HashSet<String>()
+    /** Rows a transfer is working on right now, and the song each one's file
+     *  is for: a cancelled transfer winding down still holds its file. */
+    private val active = HashMap<String, Triple<String, String, String>>()
     private val strikes = HashMap<String, Int>()
     private val notBefore = HashMap<String, Long>()
 
@@ -382,6 +384,20 @@ internal object SamoDownloads {
      *  its word here; opening it is what tells. */
     private fun mayExist(uri: String): Boolean = fileAt(uri)?.exists() ?: true
 
+    /**
+     * False when this finished download has no file, or its file holds less
+     * than went into it, as a phone that lost power before its disk caught up
+     * can leave one. Files on the card are for JS to hold against the card.
+     */
+    private fun holdsItsFile(entry: Entry): Boolean {
+        val uri = entry.localUri ?: return false
+        return fileAt(uri)?.let { holds(it, entry.bytesDownloaded) } ?: true
+    }
+
+    /** A file that is not there has no bytes either. */
+    internal fun holds(file: File, bytes: Long?): Boolean =
+        file.length().let { it > 0 && it >= (bytes ?: 0L) }
+
     private fun fileAt(uri: String): File? =
         if (uri.startsWith("file://")) android.net.Uri.parse(uri).path?.let(::File) else null
 
@@ -417,13 +433,23 @@ internal object SamoDownloads {
 
     /** Queues [inputs] together, in this order. Returns the rows as they now
      *  stand: for a song already downloaded or on its way, the one it has. */
-    fun enqueue(context: Context, inputs: List<Entry>): List<Entry> = callOnIo(context) { app ->
+    fun enqueue(context: Context, inputs: List<Entry>): List<Entry> =
+        callOnIo(context) { app -> enqueueOnIo(app, inputs) }
+
+    /** [enqueue] without waiting for the IO thread: [done] runs on it. For the
+     *  React bridge, whose one native-modules thread every module shares. */
+    fun enqueueAsync(context: Context, inputs: List<Entry>, done: (Result<List<Entry>>) -> Unit) {
+        val work = task(context) { app -> enqueueOnIo(app, inputs) }
+        ioExecutor.execute { done(runCatching { work() }) }
+    }
+
+    private fun enqueueOnIo(app: Context, inputs: List<Entry>): List<Entry> {
         val bySlot = rows.values.groupBy { it.slot }.toMutableMap()
         val resolved = inputs.map { input ->
             enqueueInternal(input, bySlot[input.slot].orEmpty()).also { bySlot[it.slot] = listOf(it) }
         }
         requestQueue(app)
-        resolved
+        return resolved
     }
 
     private fun enqueueInternal(input: Entry, inSlot: List<Entry>): Entry {
@@ -488,7 +514,7 @@ internal object SamoDownloads {
 
     fun clearAll(context: Context) = runOnIo(context) { app ->
         val all = rows.values.toList()
-        active.forEach(::stopTransfer)
+        active.keys.forEach(::stopTransfer)
         rows.clear()
         all.forEach { dropFiles(app, it) }
         changed()
@@ -675,10 +701,10 @@ internal object SamoDownloads {
 
     private fun refetchMissing(app: Context) {
         val gone = rows.values.filter { entry ->
-            entry.status == Status.Completed && (entry.localUri == null || !mayExist(entry.localUri))
+            entry.status == Status.Completed && !holdsItsFile(entry)
         }
         gone.forEach { put(it.lostItsFile()) }
-        if (gone.isNotEmpty()) Log.w(TAG, "${gone.size} downloaded file(s) are gone; fetching them again")
+        if (gone.isNotEmpty()) Log.w(TAG, "${gone.size} downloaded file(s) are gone or empty; fetching them again")
     }
 
     private fun Entry.lostItsFile(): Entry =
@@ -701,8 +727,9 @@ internal object SamoDownloads {
 
     /** The player could not open [localUri]. */
     fun reportMissingFile(context: Context, localUri: String) = runOnIo(context) { app ->
-        if (mayExist(localUri)) return@runOnIo
-        rows.values.filter { it.localUri == localUri }.forEach { put(it.lostItsFile()) }
+        val lost = rows.values.filter { it.localUri == localUri && !holdsItsFile(it) }
+        if (lost.isEmpty()) return@runOnIo
+        lost.forEach { put(it.lostItsFile()) }
         requestQueue(app)
     }
 
@@ -785,13 +812,19 @@ internal object SamoDownloads {
     internal fun nextTransfer(context: Context): Next = callOnIo(context) { app ->
         val now = SystemClock.elapsedRealtime()
         val metered = SamoNetworkMonitor.isMetered(app)
-        val ready = rows.values.filter { it.isReady(metered) && it.id !in active }
+        // Never two transfers into one file: a song cancelled and asked for
+        // again waits for the old transfer, which deletes its file on the way
+        // out.
+        val busy = active.values.toSet()
+        val ready = rows.values.filter {
+            it.isReady(metered) && it.id !in active && it.slot !in busy
+        }
         val next = ready
             .filter { (notBefore[it.id] ?: 0L) <= now }
             .minWithOrNull(compareBy({ it.automatic }, { it.enqueuedAt }))
         when {
             next != null -> {
-                active.add(next.id)
+                active[next.id] = next.slot
                 put(next.copy(status = Status.Downloading, errorMessage = null))
                 Next.Transfer(rows.getValue(next.id))
             }
@@ -826,7 +859,7 @@ internal object SamoDownloads {
         current(context).completedByTrack[entry.trackId]?.firstOrNull {
             it.id != entry.id &&
                 it.collection.sourceId == entry.collection.sourceId &&
-                it.localUri != null && mayExist(it.localUri)
+                holdsItsFile(it)
         }
 
     internal fun finishTransfer(context: Context, id: String, outcome: Outcome) =
@@ -1051,12 +1084,25 @@ internal object SamoDownloads {
         ioExecutor.schedule({
             persistPending = false
             try {
-                val snapshot = JSONArray()
-                rows.values.forEach { snapshot.put(it.toJson()) }
-                // Written aside and renamed: a process killed halfway through
-                // writing the registry itself would leave no list at all.
+                // Written aside, synced and renamed: a process killed or a
+                // phone switched off halfway through would otherwise leave no
+                // list at all. One row at a time: the whole list built as one
+                // string was megabytes of garbage at every save, and a library
+                // downloading saves about every second.
                 val pending = File(registryFile.path + ".tmp")
-                pending.writeText(snapshot.toString(), Charsets.UTF_8)
+                FileOutputStream(pending).use { stream ->
+                    val out = stream.bufferedWriter(Charsets.UTF_8)
+                    out.write("[")
+                    var first = true
+                    for (row in rows.values) {
+                        if (!first) out.write(",")
+                        first = false
+                        out.write(row.toJson().toString())
+                    }
+                    out.write("]")
+                    out.flush()
+                    stream.fd.sync()
+                }
                 if (!pending.renameTo(registryFile)) throw IOException("rename failed")
             } catch (error: Exception) {
                 Log.w(TAG, "could not persist registry", error)

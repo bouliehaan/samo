@@ -6,8 +6,10 @@ import {
 import { type MobileMediaDetail } from '@samo/core/mobile';
 
 import { loadAndroidMediaDetail } from '../services/media-detail';
+import { loadMirrorMediaDetailIfFresh } from '../services/media-detail-freshness';
 import {
     type AndroidRecentContentSourceItem,
+    getRecentContentItemKey,
     recentContentItemFromMediaDetail,
 } from '../services/recent-content';
 import { getAuthSession } from '../state/auth-session';
@@ -33,7 +35,20 @@ export const handleOpenBookInfo = async (
     const isCurrentRequest = () => bookInfoRequestId.current === requestId;
     setContextMenuTarget(null);
     setBookInfoState({ item, status: 'loading', variant });
-    const next = await loadAndroidMediaDetail(getAuthSession().serverConnection, item);
+    const serverConnection = getAuthSession().serverConnection;
+    // The phone's copy first, like a detail page: it answers at once, and it
+    // is the only answer offline.
+    const mirrored = await loadMirrorMediaDetailIfFresh(
+        item,
+        serverConnection,
+        getRecentContentItemKey(item),
+    ).catch(() => null);
+    if (!isCurrentRequest()) return;
+    if (mirrored) {
+        setBookInfoState({ detail: mirrored, item, status: 'loaded', variant });
+        return;
+    }
+    const next = await loadAndroidMediaDetail(serverConnection, item);
     if (!isCurrentRequest()) return;
 
     if (next.status === 'loaded') {

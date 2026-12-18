@@ -332,10 +332,6 @@ export const isPlaylistOwnedByUser = (
     return false;
 };
 
-export const getMobileMediaDetailErrorMessage = (error: unknown) => {
-    return error instanceof Error ? error.message : 'Failed to load media detail';
-};
-
 // ---------------------------------------------------------------------------
 // samo native detail loaders
 // ---------------------------------------------------------------------------

@@ -31,7 +31,7 @@ import { getPlaybackBridge } from '../state/playback-bridge';
 import { setAndroidPlaybackState } from '../state/playback-store';
 import { rememberMediaDetail } from '../utils/media-detail-cache';
 import { getNativeResumeProgress } from '../utils/native-resume';
-import { fresherResumeProgress } from '../utils/playback-resume';
+import { fresherResumeProgress, withResumePosition } from '../utils/playback-resume';
 import {
     audiobookFilesTimelineDurationSeconds,
     buildAudiobookFilePlaybackQueue,
@@ -47,6 +47,7 @@ import {
     mediaDetailRequestId,
 } from './handler-state';
 import { recordRecentContentItem } from './recents';
+import { describeError } from '../utils/error-message';
 
 const playlistPlaybackOptions = (
     detail: MobileMediaDetail,
@@ -111,6 +112,10 @@ export const handlePlayMediaTrack = async (
         const playOptions = playlistPlaybackOptions(detail, false);
 
         if (detail.type === MobileMediaDetailType.AUDIOBOOK) {
+            // The start was chosen here: a chapter, or the saved spot the book's
+            // resume just looked up. Another look at the saved spot would move a
+            // chapter tap back to it.
+            const bookPlayOptions = { ...playOptions, skipResumeRefresh: true };
             const targetBookSeconds = track.startSeconds ?? 0;
 
             // samo audiobooks: build a real multi-file ExoPlayer queue from
@@ -145,12 +150,20 @@ export const handlePlayMediaTrack = async (
                     const sessionItems = queue.items.map((candidate, candidateIndex) =>
                         candidateIndex === queue.index ? startItem : candidate,
                     );
-                    await handlePlayItem(startItem, sessionItems, queue.index, playOptions);
+                    await handlePlayItem(startItem, sessionItems, queue.index, bookPlayOptions);
                     return;
                 }
             }
 
-            await handlePlayItem(preparedTrack, [preparedTrack], 0, playOptions);
+            // One playable for the book (no file manifest): it starts at the
+            // chosen second itself.
+            const startSeconds = targetBookSeconds - (preparedTrack.progressOffsetSeconds ?? 0);
+            await handlePlayItem(
+                startSeconds > 0 ? withResumePosition(preparedTrack, startSeconds) : preparedTrack,
+                [preparedTrack],
+                0,
+                bookPlayOptions,
+            );
             return;
         }
 
@@ -318,7 +331,7 @@ export const handlePlayMediaTrack = async (
         if (!isCurrentRequest()) return;
         setMediaDetailState({
             itemTitle: detail.title,
-            message: error instanceof Error ? error.message : 'Playback failed',
+            message: describeError(error, 'Playback failed'),
             status: 'error',
         });
     }

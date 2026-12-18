@@ -19,6 +19,7 @@ import { safeParseJson } from '../utils/json';
 
 const ARTWORK_DIR = `${FileSystem.documentDirectory ?? ''}samo-artwork/`;
 const INDEX_FILE = `${ARTWORK_DIR}index.json`;
+const INDEX_TEMP_FILE = `${ARTWORK_DIR}index.json.tmp`;
 const PERSIST_DEBOUNCE_MS = 12_000;
 /** See scheduleAccessPersist — lastAccess-only writes ride a far slower timer. */
 const ACCESS_PERSIST_DEBOUNCE_MS = 5 * 60_000;
@@ -123,38 +124,52 @@ const inFlightDownloads = new Map<string, Promise<string | null>>();
  */
 let totalCachedBytes = 0;
 
-/** Fires whenever the synchronous index becomes available or an entry lands, so
- *  views that resolved to a remote URL before the index loaded can re-peek. */
-const indexListeners = new Set<() => void>();
+/** Views waiting for a cover, by the file it will be kept in. */
+const coverListeners = new Map<string, Set<() => void>>();
 
-const notifyIndexListeners = (): void => {
-    indexListeners.forEach((listener) => {
+const notifyCoverListeners = (listeners: Iterable<() => void> | undefined): void => {
+    // A copy: a listener that has its answer unsubscribes.
+    for (const listener of [...(listeners ?? [])]) {
         try {
             listener();
         } catch {
             // a view listener must never break the cache
         }
-    });
+    }
+};
+
+/** Every waiting view, for when the answer may have changed for all of them. */
+const notifyAllCoverListeners = (): void => {
+    notifyCoverListeners([...coverListeners.values()].flatMap((listeners) => [...listeners]));
 };
 
 /**
- * Subscribe to "the local index changed".
+ * Hear when the cache may have an answer for one cover: the index finished
+ * loading, or this cover landed.
  *
  * `warmArtworkCache()` is fire-and-forget at module load, so during boot —
  * exactly when the most tiles mount — `peekArtworkLocalUri` answers null for
  * everything. `ArtworkImage` pins that answer for the lifetime of the cover, so
  * a whole first screen of already-cached art was fetched over the network
  * instead. Views take this to learn that the index has arrived and re-peek once.
+ *
+ * Per cover, because a library warm lands thousands of them: telling every
+ * waiting tile about each one redrew all of them every time.
  */
-export const subscribeArtworkIndex = (listener: () => void): (() => void) => {
-    indexListeners.add(listener);
+export const subscribeArtworkCover = (url: string, listener: () => void): (() => void) => {
+    const { name } = addressOf(url);
+    const listeners = coverListeners.get(name) ?? new Set();
+    coverListeners.set(name, listeners);
+    listeners.add(listener);
     return () => {
-        indexListeners.delete(listener);
+        listeners.delete(listener);
+        if (listeners.size === 0 && coverListeners.get(name) === listeners) {
+            coverListeners.delete(name);
+        }
     };
 };
 
 /** True once the synchronous peek can give a trustworthy answer. */
-export const isArtworkIndexLoaded = (): boolean => loadedIndex !== null;
 
 const setIndexEntry = (index: ArtworkIndex, name: string, entry: ArtworkEntry): void => {
     const existing = index.get(name);
@@ -193,26 +208,60 @@ const ensureDir = async (): Promise<void> => {
     }
 };
 
-const isCurrentPersistedIndex = (value: unknown): value is PersistedIndex => {
+const isPersistedIndex = (value: unknown): value is PersistedIndex => {
     if (typeof value !== 'object' || value === null) {
         return false;
     }
     const candidate = value as Partial<PersistedIndex>;
     return (
-        candidate.version === INDEX_VERSION &&
+        typeof candidate.version === 'number' &&
         typeof candidate.entries === 'object' &&
         candidate.entries !== null
     );
 };
 
+/**
+ * The index read back from the covers themselves, for when its file is missing
+ * or cannot be read. Only whole covers carry a bare name (a download in
+ * progress is a `.part`), so every name found is a cover that can be drawn.
+ * Their width is not recorded anywhere else; the cache's own width is what all
+ * of them but a few old originals have.
+ */
+const rebuildIndex = async (index: ArtworkIndex): Promise<void> => {
+    const names = (await FileSystem.readDirectoryAsync(ARTWORK_DIR)).filter(
+        (name) => !name.includes('.'),
+    );
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+        while (cursor < names.length) {
+            const name = names[cursor]!;
+            cursor += 1;
+            const info = await FileSystem.getInfoAsync(`${ARTWORK_DIR}${name}`);
+            if (info.exists && info.size > 0) {
+                setIndexEntry(index, name, {
+                    bytes: info.size,
+                    lastAccess: 0,
+                    width: COVER_CACHE_WIDTH,
+                });
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: 8 }, () => worker()));
+    if (index.size > 0) {
+        schedulePersist();
+    }
+};
+
 const loadIndex = async (): Promise<ArtworkIndex> => {
-    await ensureDir();
     const index: ArtworkIndex = new Map();
     totalCachedBytes = 0;
     try {
-        const raw = await FileSystem.readAsStringAsync(INDEX_FILE);
-        const parsed = safeParseJson<unknown>(raw);
-        if (isCurrentPersistedIndex(parsed)) {
+        await ensureDir();
+        const raw = await FileSystem.readAsStringAsync(INDEX_FILE).catch(() => null);
+        const parsed = raw === null ? null : safeParseJson<unknown>(raw);
+        if (!isPersistedIndex(parsed)) {
+            await rebuildIndex(index);
+        } else if (parsed.version === INDEX_VERSION) {
             for (const [name, entry] of Object.entries(parsed.entries)) {
                 if (entry && typeof entry.bytes === 'number') {
                     setIndexEntry(index, name, {
@@ -224,26 +273,20 @@ const loadIndex = async (): Promise<ArtworkIndex> => {
                 }
             }
         } else {
-            // Legacy (or future) cache scheme: the on-disk filenames can't match
-            // our canonical lookups, so they'd peek-miss forever and waste disk.
-            // Drop the directory once and write a fresh version marker; the bulk
-            // prefetch re-warms everything under stable keys on the next sync.
-            await FileSystem.deleteAsync(ARTWORK_DIR, { idempotent: true }).catch(
-                () => undefined,
-            );
+            // Another cache scheme: the on-disk filenames can't match our
+            // canonical lookups, so they'd peek-miss forever and waste disk.
+            // Drop the directory once; the bulk prefetch re-warms everything
+            // under stable keys on the next sync.
+            await FileSystem.deleteAsync(ARTWORK_DIR, { idempotent: true });
             await ensureDir();
-            await FileSystem.writeAsStringAsync(
-                INDEX_FILE,
-                JSON.stringify({ entries: {}, version: INDEX_VERSION }),
-            ).catch(() => undefined);
         }
     } catch {
-        // No persisted index yet (or unreadable) — start empty.
+        // Whatever was read before the failure is what the cache starts with.
     }
     loadedIndex = index;
     // Views that mounted during boot pinned a null peek; tell them the index is
     // here so they can resolve to the local file instead of the network.
-    notifyIndexListeners();
+    notifyAllCoverListeners();
     return index;
 };
 
@@ -310,20 +353,28 @@ export const peekArtworkCopy = (
     };
 };
 
-const persistIndex = async (): Promise<void> => {
+const writeIndex = async (): Promise<void> => {
     try {
         const index = await getIndex();
-        const entries: Record<string, ArtworkEntry> = {};
-        for (const [name, entry] of index) {
-            entries[name] = entry;
-        }
+        const entries = Object.fromEntries(index);
+        // Beside it, then renamed over it: an app killed mid-write must leave
+        // the old index, not half of the new one.
         await FileSystem.writeAsStringAsync(
-            INDEX_FILE,
+            INDEX_TEMP_FILE,
             JSON.stringify({ entries, version: INDEX_VERSION }),
         );
+        await FileSystem.moveAsync({ from: INDEX_TEMP_FILE, to: INDEX_FILE });
     } catch {
         // Best-effort; the index rebuilds from disk if lost.
     }
+};
+
+/** One write at a time: they share the temp file. */
+let lastIndexWrite: Promise<void> = Promise.resolve();
+
+const persistIndex = (): Promise<void> => {
+    lastIndexWrite = lastIndexWrite.then(writeIndex);
+    return lastIndexWrite;
 };
 
 const schedulePersist = (): void => {
@@ -404,25 +455,23 @@ const downloadArtwork = async (
     address: CoverAddress,
     fileUri: string,
     headers: Record<string, string> | undefined,
-    replacing: boolean,
 ): Promise<string | null> => {
-    // A replacement lands beside the copy it replaces and is renamed over it
-    // (an atomic replace), so a download that fails leaves that copy as it was.
-    const target = replacing ? `${fileUri}.part` : fileUri;
+    // Fetched beside its place and renamed into it (an atomic replace): a
+    // download that fails leaves any copy already there as it was, and a file
+    // under a cover's name is always a whole cover.
+    const partUri = `${fileUri}.part`;
     try {
         await ensureDir();
         const result = await FileSystem.downloadAsync(
             address.url,
-            target,
+            partUri,
             headers ? { headers } : undefined,
         );
         if (result.status >= 400) {
-            await FileSystem.deleteAsync(target, { idempotent: true }).catch(() => undefined);
+            await FileSystem.deleteAsync(partUri, { idempotent: true }).catch(() => undefined);
             return null;
         }
-        if (replacing) {
-            await FileSystem.moveAsync({ from: target, to: fileUri });
-        }
+        await FileSystem.moveAsync({ from: partUri, to: fileUri });
         const info = await FileSystem.getInfoAsync(fileUri);
         if (!info.exists) {
             return null;
@@ -438,7 +487,7 @@ const downloadArtwork = async (
         schedulePrune();
         // A cover that just landed is a cover a mounted tile may still be
         // waiting on over the network.
-        notifyIndexListeners();
+        notifyCoverListeners(coverListeners.get(address.name));
         return fileUri;
     } catch {
         return null;
@@ -461,7 +510,6 @@ const cacheArtwork = async (
 
     const index = await getIndex();
     const existing = index.get(name);
-    let replacing = false;
     if (existing) {
         const info = await FileSystem.getInfoAsync(fileUri);
         if (info.exists) {
@@ -472,7 +520,6 @@ const cacheArtwork = async (
             if (!replaceOtherWidths || existing.width === address.width) {
                 return fileUri;
             }
-            replacing = true;
         } else {
             // The file vanished under us (an external clear, a failed write).
             // Drop the entry through the accounting helper so the running
@@ -485,7 +532,7 @@ const cacheArtwork = async (
     if (pending) {
         return pending;
     }
-    const download = downloadArtwork(address, fileUri, headers, replacing).finally(() => {
+    const download = downloadArtwork(address, fileUri, headers).finally(() => {
         inFlightDownloads.delete(name);
     });
     inFlightDownloads.set(name, download);
@@ -606,5 +653,5 @@ export const clearArtworkCache = async (): Promise<void> => {
     inFlightDownloads.clear();
     await ensureDir();
     schedulePersist();
-    notifyIndexListeners();
+    notifyAllCoverListeners();
 };

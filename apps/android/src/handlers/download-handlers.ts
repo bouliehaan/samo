@@ -23,6 +23,7 @@ import {
     markDownloadRequested,
 } from '../state/download-progress';
 import { setContextMenuTarget } from '../state/media-overlays';
+import { describeError } from '../utils/error-message';
 import {
     getDownloadedCollectionKey,
     getDownloadedTrackKey,
@@ -103,6 +104,29 @@ export const handleDownloadCollectionItem = async (
     }
 };
 
+/**
+ * Claims the download arc for [key] while [enqueue] runs, and gives it back
+ * unless something was queued: a throw included, which used to leave the arc
+ * spinning for a download that never started.
+ */
+const withRequestedArc = async (
+    kind: 'collection' | 'track',
+    key: string,
+    enqueue: () => Promise<boolean>,
+): Promise<void> => {
+    markDownloadRequested(kind, key);
+    let started = false;
+    try {
+        started = await enqueue();
+    } catch (error) {
+        Alert.alert('Download', describeError(error, 'Could not start the download.'));
+    } finally {
+        if (!started) {
+            clearDownloadRequested(kind, key);
+        }
+    }
+};
+
 export const handleDownloadSongTrack = async (
     track: MobileMediaTrack,
     detail: MobileMediaDetail | undefined,
@@ -115,12 +139,11 @@ export const handleDownloadSongTrack = async (
     // chapter files don't exist as separate downloads.
     if (detail?.type === MobileMediaDetailType.AUDIOBOOK) {
         const bookKey = getDownloadedCollectionKey(detail.source.id, detail.id);
-        markDownloadRequested('collection', bookKey);
-        const result = await enqueueCollectionDownload(detail, serverConnection);
-        if (result.enqueued === 0) {
-            clearDownloadRequested('collection', bookKey);
-        }
-        reportDownloadResult(result);
+        await withRequestedArc('collection', bookKey, async () => {
+            const result = await enqueueCollectionDownload(detail, serverConnection);
+            reportDownloadResult(result);
+            return result.enqueued > 0;
+        });
         return;
     }
 
@@ -131,18 +154,17 @@ export const handleDownloadSongTrack = async (
             detail.source.id,
             track.episodeId ?? track.id,
         );
-        markDownloadRequested('track', episodeKey);
-        const outcome = await enqueueSinglePodcastEpisodeDownload(
-            detail,
-            track,
-            serverConnection,
-        );
-        if (!outcome.enqueued) {
-            clearDownloadRequested('track', episodeKey);
-        }
-        if (outcome.reason) {
-            Alert.alert('Download', outcome.reason);
-        }
+        await withRequestedArc('track', episodeKey, async () => {
+            const outcome = await enqueueSinglePodcastEpisodeDownload(
+                detail,
+                track,
+                serverConnection,
+            );
+            if (outcome.reason) {
+                Alert.alert('Download', outcome.reason);
+            }
+            return outcome.enqueued;
+        });
         return;
     }
 
@@ -152,17 +174,16 @@ export const handleDownloadSongTrack = async (
         return;
     }
     const trackKey = getDownloadedTrackKey(source.id, track.id);
-    markDownloadRequested('track', trackKey);
-    const outcome = await enqueueSingleMusicTrackDownload(
-        track,
-        source,
-        track.artworkUrl ?? detail?.artworkUrl,
-        serverConnection,
-    );
-    if (!outcome.enqueued) {
-        clearDownloadRequested('track', trackKey);
-    }
-    if (outcome.reason) {
-        Alert.alert('Download', outcome.reason);
-    }
+    await withRequestedArc('track', trackKey, async () => {
+        const outcome = await enqueueSingleMusicTrackDownload(
+            track,
+            source,
+            track.artworkUrl ?? detail?.artworkUrl,
+            serverConnection,
+        );
+        if (outcome.reason) {
+            Alert.alert('Download', outcome.reason);
+        }
+        return outcome.enqueued;
+    });
 };

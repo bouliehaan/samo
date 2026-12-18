@@ -8,10 +8,11 @@ import {
     getPlaybackProgressSeconds,
     getPlayerPositionMsForPlaybackProgress,
 } from '../utils/playback-progress-math';
-import { refreshActiveEndpoint } from './endpoint-selection';
+import { findServer } from './server-address';
 import { loadCurrentPlaybackProgress } from './playback-progress';
 import { triggerCatalogSyncNow } from './headless-catalog-sync';
 import { loadHomeForConnection } from './home-flow';
+import { describeError } from '../utils/error-message';
 
 /** The Settings "Sync with server" action. */
 export const syncWithServer = async (): Promise<{ message?: string; ok: boolean }> => {
@@ -23,7 +24,7 @@ export const syncWithServer = async (): Promise<{ message?: string; ok: boolean 
         // One retry first — a user tapping "sync" is usually a user who thinks
         // the server is back, and they are often right. Only report offline if
         // the probe agrees with us.
-        await refreshActiveEndpoint({ force: true });
+        await findServer();
         if (isOfflineNow()) {
             return { message: 'Offline — nothing to sync with', ok: false };
         }
@@ -81,7 +82,7 @@ export const syncWithServer = async (): Promise<{ message?: string; ok: boolean 
         return { ok: true };
     } catch (error) {
         return {
-            message: error instanceof Error ? error.message : 'Sync failed',
+            message: describeError(error, 'Sync failed'),
             ok: false,
         };
     }

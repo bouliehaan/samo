@@ -37,12 +37,6 @@ internal object SamoCatalogWriter {
     private const val DB_NAME = "samo-catalog.db"
     private const val BUSY_TIMEOUT_MS = 5_000L
 
-    /**
-     * Ceiling on stored detail payloads per source. Details are a browse-time
-     * cache with no natural bound; see [pruneDetailsToByteLimit].
-     */
-    private const val DETAIL_CACHE_MAX_BYTES = 24L * 1024L * 1024L
-
     /** Page size the catalog should be on; see [rebuildForPageSizeIfNeeded]. */
     private const val TARGET_PAGE_SIZE = 4096L
 
@@ -281,6 +275,13 @@ internal object SamoCatalogWriter {
             )
             """.trimIndent(),
         )
+        // When a sync last changed what the mirror holds. Added to a table
+        // that already exists on devices, so added here and not above.
+        val hasChangedAt = db.rawQuery("PRAGMA table_info(catalog_sync_state)", null).use { c ->
+            val name = c.getColumnIndexOrThrow("name")
+            generateSequence { if (c.moveToNext()) c.getString(name) else null }.any { it == "changed_at" }
+        }
+        if (!hasChangedAt) db.execSQL("ALTER TABLE catalog_sync_state ADD COLUMN changed_at INTEGER")
     }
 
     // -----------------------------------------------------------------------
@@ -611,50 +612,6 @@ internal object SamoCatalogWriter {
         }
     }
 
-    /**
-     * Evict least-recently-synced `catalog_detail` rows until the source's
-     * detail payloads fit under [DETAIL_CACHE_MAX_BYTES].
-     *
-     * The watermark prune above only removes rows the LAST FULL SYNC did not
-     * refresh, which is not a bound: details accumulate as the user browses,
-     * and a delta sync refreshes the rows it touches rather than dropping any.
-     * A real catalog reached 2,241 rows / 78MB this way. A detail row is pure
-     * cache — anything evicted here is re-crawled on demand — so the only cost
-     * of being wrong is one refetch.
-     *
-     * Accumulates in Kotlin rather than a windowed DELETE so this does not
-     * depend on the bundled SQLite's window-function support.
-     */
-    fun pruneDetailsToByteLimit(db: SQLiteDatabase, sourceId: String) {
-        val doomed = ArrayList<String>()
-        var running = 0L
-        db.rawQuery(
-            """
-            SELECT cache_key, LENGTH(payload)
-            FROM catalog_detail
-            WHERE source_id = ?
-            ORDER BY synced_at DESC, cache_key ASC
-            """.trimIndent(),
-            arrayOf(sourceId),
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                running += cursor.getLong(1)
-                if (running > DETAIL_CACHE_MAX_BYTES) {
-                    doomed.add(cursor.getString(0))
-                }
-            }
-        }
-        if (doomed.isEmpty()) return
-        for (batch in doomed.chunked(DELETE_CHUNK)) {
-            val placeholders = batch.joinToString(",") { "?" }
-            db.execSQL(
-                "DELETE FROM catalog_detail WHERE source_id = ? AND cache_key IN ($placeholders)",
-                arrayOf(sourceId, *batch.toTypedArray()),
-            )
-        }
-        Log.i(TAG, "detail cache over budget — evicted ${doomed.size} row(s) for $sourceId")
-    }
-
     // -----------------------------------------------------------------------
     // Detail payloads (artist / playlist / podcast / audiobook crawls).
     // cache_key MUST stay `${type}:${entityId}` — the JS readers
@@ -819,6 +776,15 @@ internal object SamoCatalogWriter {
         )
     }
 
+    /** Stamps [at] as when the mirror's content last changed. Every other
+     *  write of the row leaves the stamp alone. */
+    fun markMirrorChanged(db: SQLiteDatabase, sourceId: String, at: Long) {
+        db.execSQL(
+            "UPDATE catalog_sync_state SET changed_at = ? WHERE source_id = ?",
+            arrayOf<Any>(at, sourceId),
+        )
+    }
+
     fun markSyncFailed(db: SQLiteDatabase, sourceId: String, message: String) {
         val prior = getSyncState(db, sourceId)
         writeSyncState(
@@ -842,7 +808,9 @@ internal object SamoCatalogWriter {
         db.rawQuery(
             "SELECT " +
                 "(SELECT COUNT(*) FROM catalog_item WHERE source_id = ?), " +
-                "(SELECT COUNT(*) FROM catalog_track WHERE source_id = ?), " +
+                // A song sits once in its album and again in each playlist
+                // that has it; the count shown is of songs.
+                "(SELECT COUNT(DISTINCT track_id) FROM catalog_track WHERE source_id = ?), " +
                 "(SELECT COUNT(*) FROM catalog_detail WHERE source_id = ?)",
             arrayOf(sourceId, sourceId, sourceId),
         ).use { c ->

@@ -13,6 +13,8 @@ vi.mock('react-native', () => ({
         },
     },
 }));
+// Home's shelf tile on a 360dp wide phone.
+vi.mock('../theme/layout', () => ({ HOME_PRIMARY_TILE: 167 }));
 vi.mock('../tv/tv-styles', () => ({ TV_TILE: 144 }));
 
 const SAMO_COVER = 'https://music.example.com/api/v1/media/images/cover_abc/image';
@@ -92,9 +94,10 @@ describe('COVER_CACHE_WIDTH', () => {
         expect(COVER_CACHE_WIDTH).toBe(256);
     });
 
-    it("keeps a phone's covers as the server stores them", async () => {
+    it("keeps a phone's covers at its Home tile's size", async () => {
         device.isTV = false;
+        device.scale = 3;
         const { COVER_CACHE_WIDTH } = await load();
-        expect(COVER_CACHE_WIDTH).toBeUndefined();
+        expect(COVER_CACHE_WIDTH).toBe(512);
     });
 });

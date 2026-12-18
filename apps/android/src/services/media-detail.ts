@@ -1,7 +1,6 @@
 import {
     buildSamoAudiobookQueueFromFiles,
     buildSamoPodcastEpisodePlayback,
-    getMobileMediaDetailErrorMessage,
     loadMobileMediaDetail,
     type MobileHomeItem,
     MobileHomeItemType,
@@ -18,6 +17,8 @@ import {
     findServerAuthenticationForSource,
     type ServerAuthenticationResult,
 } from '@samo/core/server';
+
+import { describeError } from '../utils/error-message';
 
 export type AndroidMediaDetailState =
     | { detail: MobileMediaDetail; status: 'loaded' }
@@ -277,7 +278,7 @@ export const loadAndroidMediaDetail = async (
     } catch (error) {
         return {
             itemTitle: item.title,
-            message: getMobileMediaDetailErrorMessage(error),
+            message: describeError(error, 'Failed to load media detail'),
             status: 'error',
         };
     }

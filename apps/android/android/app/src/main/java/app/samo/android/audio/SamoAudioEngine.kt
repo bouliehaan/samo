@@ -9,10 +9,10 @@ import android.media.AudioManager
 import android.media.AudioMixerAttributes
 import android.media.AudioTrack
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -63,9 +63,11 @@ internal class SamoAudioEngine(
     reactContext,
     mainHandler,
     object : SamoServiceBinder.Callbacks {
-      override fun onServiceConnected(service: SamoPlaybackService) {
-        playerListenersInstalledOn = null
-      }
+      // Listeners follow the player instance (installListenersIfNeeded), so a
+      // new service needs nothing here. Clearing the mark here once added a
+      // second listener to the same player: every event, an ended track
+      // included, was handled twice.
+      override fun onServiceConnected(service: SamoPlaybackService) = Unit
       override fun onServiceDisconnected() {
         playerListenersInstalledOn = null
       }
@@ -276,7 +278,7 @@ internal class SamoAudioEngine(
     // Durable last-position journal: replays any write a previous process was
     // killed before acknowledging, so a hard kill mid-final-write no longer
     // loses the spot. filesDir is app-private internal storage.
-    SamoProgressSync.bindPersistence(reactContext.filesDir)
+    SamoProgressSync.bindPersistence(reactContext)
     SamoProgressSync.onPlaybackStalled = {
       mainHandler.post {
         val player = binder.boundService?.getCurrentPlayer()
@@ -333,8 +335,20 @@ internal class SamoAudioEngine(
   /** Engine-level recovery state. Overrides the player's ExoPlayer-derived
    *  status when set to anything other than Normal — that's how new states
    *  like "waiting_for_network" / "stale_auth" reach JS without polluting the
-   *  player's own state machine. */
+   *  player's own state machine.
+   *
+   *  The service keeps the phone awake for a recovery only while there is one,
+   *  and every way out of it comes through here. A pause, a stop or a new song
+   *  used to set this alone and leave the service holding on: its Wi-Fi lock
+   *  for good, and ten more minutes of wake lock at every later pause. */
   private var engineMode: SamoPlaybackRecovery.Mode = SamoPlaybackRecovery.Mode.Normal
+    set(mode) {
+      field = mode
+      binder.boundService?.setRecoveryActive(
+        mode == SamoPlaybackRecovery.Mode.Recovering ||
+          mode == SamoPlaybackRecovery.Mode.WaitingForNetwork,
+      )
+    }
   private var lastAutoAdvanceSessionId: String? = null
   /**
    * The user's repeat setting (Player.REPEAT_MODE_*). Media3 owns the actual
@@ -368,6 +382,16 @@ internal class SamoAudioEngine(
   private var noisyHandlingRestore: Runnable? = null
   private var noisyHandlingSuppressedSessionId: String? = null
   private var sleepTimerStop: Runnable? = null
+  /**
+   * Keeps the CPU awake while a sleep timer runs. postDelayed counts by a clock
+   * that stands still while the CPU sleeps, and an offloaded song lets it sleep
+   * through most of the song: the timer went off late, or not at all.
+   */
+  private val sleepTimerAwake by lazy {
+    (reactContext.getSystemService(Context.POWER_SERVICE) as PowerManager)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "samo:sleep-timer")
+      .apply { setReferenceCounted(false) }
+  }
 
 
   fun addListener(eventName: String) = Unit
@@ -409,10 +433,12 @@ internal class SamoAudioEngine(
 
       val url = source.getOptionalString("url")
       val kind = source.getOptionalString("samoProgressKind")
+      val isLocalFile = url != null && (url.startsWith("file:") || url.startsWith("content:"))
       // Phase 2 PROPER: refresh through the kind/target path when the item
       // carries kind+targetId, even if the URL field is missing or stale.
       // Pre-Phase-2-PROPER queues (and radio) still take the URL-only path.
-      if ((url != null && SamoNativeStreamUrl.isSamoStreamUrl(url)) || kind != null) {
+      // A file on the phone needs neither, nor a wait behind another refresh.
+      if (!isLocalFile && ((url != null && SamoNativeStreamUrl.isSamoStreamUrl(url)) || kind != null)) {
         val map = SamoBridgeMapCopier.toHashMap(source)
         SamoNativeStreamUrl.refreshQueueItemAsync(reactContext, map) { result ->
           mainHandler.post {
@@ -726,7 +752,10 @@ internal class SamoAudioEngine(
           "native playlist loaded count=${mediaItems.size} " +
             "startIndex=${trackPlaylist.index} startPositionMs=$startPositionMs",
         )
+      } else if (startPositionMs > 0) {
+        resolvedPlayer.setMediaItem(mediaItem, startPositionMs)
       } else {
+        // The default position, not 0: the live edge of a live stream.
         resolvedPlayer.setMediaItem(mediaItem)
       }
       resolvedPlayer.prepare()
@@ -754,7 +783,10 @@ internal class SamoAudioEngine(
         return@post
       }
 
-      binder.withService(promise) { service ->
+      // Only play starts the playback service: a pause, a resume or a seek with
+      // nothing loaded found no player and left the service in the foreground
+      // under a blank notification for good.
+      binder.withService(promise, startService = false) { service ->
         // Critical: must use the existing player. ensurePlayer(emptyMap()) would
         // see a header mismatch with whatever was used for play() and tear the
         // current player down — silently stopping audio every time the user
@@ -786,7 +818,7 @@ internal class SamoAudioEngine(
         return@post
       }
 
-      binder.withService(promise) { service ->
+      binder.withService(promise, startService = false) { service ->
         val resolvedPlayer = service.getCurrentPlayer()
         if (resolvedPlayer == null) {
           promise.resolve(getIdleStatusMap())
@@ -794,6 +826,11 @@ internal class SamoAudioEngine(
         }
         installListenersIfNeeded(resolvedPlayer)
         restoreNoisyHandlingNow(resolvedPlayer)
+        // At the end of the queue Play starts the last item over, as the
+        // notification's own Play does; the player ignores play() there.
+        if (resolvedPlayer.playbackState == Player.STATE_ENDED) {
+          resolvedPlayer.seekToDefaultPosition(resolvedPlayer.currentMediaItemIndex)
+        }
         // First: recovery goes on only for a player that is meant to play.
         resolvedPlayer.playWhenReady = true
         val playerError = resolvedPlayer.playerError
@@ -874,7 +911,7 @@ internal class SamoAudioEngine(
         return@post
       }
 
-      binder.withService(promise) { service ->
+      binder.withService(promise, startService = false) { service ->
         val resolvedPlayer = service.getCurrentPlayer()
         if (resolvedPlayer == null) {
           promise.resolve(getIdleStatusMap())
@@ -906,6 +943,7 @@ internal class SamoAudioEngine(
 
       val runnable = Runnable {
         sleepTimerStop = null
+        sleepTimerAwake.release()
         val remoteMediaClient = castManager.getActiveRemoteMediaClient()
         if (remoteMediaClient != null) {
           remoteMediaClient.pause()
@@ -919,6 +957,7 @@ internal class SamoAudioEngine(
         emitState("paused")
       }
       sleepTimerStop = runnable
+      sleepTimerAwake.acquire(delayMs + 60_000L)
       mainHandler.postDelayed(runnable, delayMs)
       promise.resolve(getLocalStatusMap())
     }
@@ -1138,7 +1177,7 @@ internal class SamoAudioEngine(
       onReady = { context ->
         outputRoutes.ensureOutputRouteDiscovery(
           context,
-          selectedLocalOutputDeviceId,
+          { selectedLocalOutputDeviceId },
           castManager::getCastStateMap,
           castManager::getUnavailableCastStateMap,
         ) { map -> emit("SamoAudioOutputRoutes", map) }
@@ -1178,6 +1217,7 @@ internal class SamoAudioEngine(
     val timer = sleepTimerStop ?: return
     mainHandler.removeCallbacks(timer)
     sleepTimerStop = null
+    sleepTimerAwake.release()
   }
 
   fun getCastState(promise: Promise) {
@@ -1291,32 +1331,25 @@ internal class SamoAudioEngine(
         }
         if (isCastActive()) return
         if (!isPlaying && player.playbackState == Player.STATE_ENDED) {
-          val durationMs = player.duration
-          val positionMs = player.currentPosition
-          val nearNaturalEnd =
-            durationMs > 0 &&
-              positionMs + 1500 >= durationMs
-          if (!nearNaturalEnd) {
-            Log.d(
-              "SamoAudio",
-              "ignoring transient isPlaying ended sessionId=$currentSessionId position=$positionMs duration=$durationMs",
-            )
-            emitState(getCurrentStatus(player))
-            return
-          }
-          Log.d(
-            "SamoAudio",
-            "playback stopped at end sessionId=$currentSessionId position=$positionMs",
-          )
-          // Fires the "submitted" write for the outgoing track BEFORE
-          // requestQueueAdvanceFromEnded triggers attach() for the next one.
-          // Music: increments play count. Audiobook/podcast: marks completed.
-          SamoProgressSync.detach(completed = true, reason = "ended")
-          emitState("ended")
-          requestQueueAdvanceFromEnded("isPlayingChanged")
+          reportEnd(player, "isPlayingChanged")
           return
         }
         emitState(if (isPlaying) "playing" else getCurrentStatus(player))
+      }
+
+      override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+      ) {
+        // From the app, the notification or a headset alike. Without this the
+        // highest playhead seen stayed remembered, and a retry after seeking
+        // back jumped forward again.
+        if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+          reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+        ) {
+          rememberSeek(newPosition)
+        }
       }
 
       override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -1329,28 +1362,10 @@ internal class SamoAudioEngine(
       override fun onPlaybackStateChanged(playbackState: Int) {
         if (isCastActive()) return
         if (playbackState == Player.STATE_ENDED) {
-          val durationMs = player.duration
-          val positionMs = player.currentPosition
-          val nearNaturalEnd =
-            durationMs > 0 &&
-              positionMs + 1500 >= durationMs
-          if (!nearNaturalEnd) {
-            Log.d(
-              "SamoAudio",
-              "ignoring transient ended sessionId=$currentSessionId position=$positionMs duration=$durationMs",
-            )
-            emitState(getCurrentStatus(player))
-            return
-          }
-          Log.d(
-            "SamoAudio",
-            "playback state ended sessionId=$currentSessionId position=$positionMs",
-          )
-          SamoProgressSync.detach(completed = true, reason = "ended")
-          emitState("ended")
-          requestQueueAdvanceFromEnded("playbackStateChanged")
+          reportEnd(player, "playbackStateChanged")
           return
         }
+        endReported = false
         emitState(getCurrentStatus(player))
       }
 
@@ -1459,8 +1474,22 @@ internal class SamoAudioEngine(
         // by an Up Next edit) the one loaded item sits at player index 0
         // whatever its queue position, and a repeat-one loop must not re-label
         // it as the queue's first item.
-        val newIndex =
-          if (player.mediaItemCount > 1) player.currentMediaItemIndex else queue.index
+        // By id: when an Up Next edit could not be applied to the player, its
+        // playlist and the queue no longer line up, and the player's index
+        // would name some other song.
+        val newIndex = if (player.mediaItemCount > 1) {
+          val id = mediaItem?.mediaId
+          val atIndex = player.currentMediaItemIndex
+          // The same id buildMusicMediaItem gives the player's item.
+          fun idOf(item: Map<String, Any?>) = (item["id"] as? String) ?: (item["url"] as? String)
+          if (atIndex in queue.items.indices && idOf(queue.items[atIndex]) == id) {
+            atIndex
+          } else {
+            queue.items.indexOfFirst { idOf(it) == id }
+          }
+        } else {
+          queue.index
+        }
         if (newIndex !in queue.items.indices) return
 
         // Captured BEFORE lastKnownPlaybackMediaId is overwritten below — the
@@ -1549,6 +1578,10 @@ internal class SamoAudioEngine(
         lastAutoAdvanceSessionId = null
 
         val incomingSource = newItem["source"] as? String
+        // Repeat follows the item: a podcast after songs on "repeat one" would
+        // otherwise play forever, and songs after a podcast would not repeat.
+        val repeatMode = effectiveRepeatMode(incomingSource, player.mediaItemCount > 1)
+        if (player.repeatMode != repeatMode) player.repeatMode = repeatMode
         val offloadMode = if (incomingSource == "music") {
           TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
         } else {
@@ -1788,8 +1821,51 @@ internal class SamoAudioEngine(
     emit("SamoAudioPlaybackState", getIdleStatusMap())
   }
 
+  /** Whether the player's current stay in STATE_ENDED has been reported. */
+  private var endReported = false
+
+  /**
+   * The player reached STATE_ENDED. Both the state change and the isPlaying
+   * change that comes with it say so; reported once, an end is one "ended" to
+   * JS and one step on. Twice, it skipped a chapter or an episode.
+   */
+  private fun reportEnd(player: ExoPlayer, reason: String) {
+    val durationMs = player.duration
+    val positionMs = player.currentPosition
+    val nearNaturalEnd = durationMs > 0 && positionMs + 1500 >= durationMs
+    if (!nearNaturalEnd) {
+      Log.d(
+        "SamoAudio",
+        "ignoring transient ended ($reason) sessionId=$currentSessionId position=$positionMs duration=$durationMs",
+      )
+      emitState(getCurrentStatus(player))
+      return
+    }
+    if (endReported) return
+    endReported = true
+    Log.d("SamoAudio", "playback ended ($reason) sessionId=$currentSessionId position=$positionMs")
+    // Fires the "submitted" write for the outgoing track BEFORE
+    // requestQueueAdvanceFromEnded triggers attach() for the next one.
+    // Music: increments play count. Audiobook/podcast: marks completed.
+    SamoProgressSync.detach(completed = true, reason = "ended")
+    emitState("ended")
+    requestQueueAdvanceFromEnded(reason)
+  }
+
   private fun requestQueueAdvanceFromEnded(reason: String) {
-    if (SystemClock.uptimeMillis() < suppressQueueAdvanceUntilMs) {
+    val settleMs = suppressQueueAdvanceUntilMs - SystemClock.uptimeMillis()
+    if (settleMs > 0) {
+      // Just loaded or seeked: an end now may be one the player only passes
+      // through. Look again once it has settled; still ended then is a real
+      // end (a short track, a seek to the last seconds), which used to be
+      // dropped for good, leaving the queue stopped.
+      val sessionId = currentSessionId
+      mainHandler.postDelayed({
+        val player = binder.boundService?.getCurrentPlayer()
+        if (currentSessionId == sessionId && player?.playbackState == Player.STATE_ENDED) {
+          requestQueueAdvanceFromEnded("$reason (settled)")
+        }
+      }, settleMs)
       return
     }
     val sessionId = currentSessionId ?: return
@@ -1914,6 +1990,9 @@ internal class SamoAudioEngine(
           // This nav is the newest command; invalidate any older play() still
           // minting so it can't replay over the user's navigation.
           playCommandSequence += 1
+          // Nor may a retry or a parked state of the item being left.
+          recovery.cancelPendingRetry()
+          engineMode = SamoPlaybackRecovery.Mode.Normal
           installListenersIfNeeded(resolvedPlayer)
           resolvedPlayer.seekTo(target, 0L)
           // After an unrecoverable error the player parks in IDLE with the
@@ -1958,6 +2037,9 @@ internal class SamoAudioEngine(
     val item = queue.items.getOrNull(index) ?: return false
     queue.index = index
     val commandId = ++playCommandSequence
+    // The item being left may have a retry pending; it must not fire while
+    // this one's address is looked up.
+    recovery.cancelPendingRetry()
     if (SamoTrackKey.of(item) != null) {
       playMirroredItem(item)
       return true
@@ -2090,6 +2172,14 @@ internal class SamoAudioEngine(
     }
   }
 
+  /** A seek moves the remembered playhead with it, backwards too. */
+  private fun rememberSeek(position: Player.PositionInfo) {
+    if (playerLoadInFlight) return
+    val mediaId = position.mediaItem?.mediaId ?: return
+    lastKnownPlaybackMediaId = mediaId
+    lastKnownPlaybackPositionMs = position.positionMs.coerceAtLeast(0L)
+  }
+
   private fun getCurrentStatus(resolvedPlayer: ExoPlayer): String {
     // Sticky recovery-driven states override the ExoPlayer-derived one. While
     // the engine is parked WAITING_FOR_NETWORK / STALE_AUTH, that's what JS
@@ -2118,10 +2208,6 @@ internal class SamoAudioEngine(
 
   override fun applyRecoveryMode(mode: SamoPlaybackRecovery.Mode) {
     engineMode = mode
-    binder.boundService?.setRecoveryActive(
-      mode == SamoPlaybackRecovery.Mode.Recovering ||
-        mode == SamoPlaybackRecovery.Mode.WaitingForNetwork,
-    )
     // Push the new sticky status to JS right away — emitState picks up the
     // override via getCurrentStatus() when no explicit status is supplied.
     emitState(null)
@@ -2337,7 +2423,7 @@ internal class SamoAudioEngine(
   override fun ensureOutputRouteDiscovery(context: CastContext) {
     outputRoutes.ensureOutputRouteDiscovery(
       context,
-      selectedLocalOutputDeviceId,
+      { selectedLocalOutputDeviceId },
       castManager::getCastStateMap,
       castManager::getUnavailableCastStateMap,
     ) { map -> emit("SamoAudioOutputRoutes", map) }
@@ -2429,9 +2515,6 @@ internal class SamoAudioEngine(
   }
 
   private fun findAudioOutputDevice(deviceId: Int): AudioDeviceInfo? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-      return null
-    }
     val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     return audioManager
       .getDevices(AudioManager.GET_DEVICES_OUTPUTS)

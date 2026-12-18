@@ -5,10 +5,10 @@ import {
     shouldMirrorPlaybackQueueToNative,
     subscribeToAndroidNavigationRequests,
 } from '../../services/audio-playback';
+import { getAppSession } from '../../state/app-session';
 import { getPlaybackQueue, setPlaybackQueue } from '../../state/playback-queue-store';
 import { getAndroidPlaybackState, setAndroidPlaybackState } from '../../state/playback-store';
 import { buildPlaybackProgressContextFromPlayable } from '../../utils/playback-progress-math';
-import { withResumePosition } from '../../utils/playback-resume';
 import { getPlaybackItemDurationMs } from '../../utils/playback-time';
 import { type NativePlaybackContext } from './context';
 import { syncPlaybackFromNativeEvent } from './event-sync';
@@ -103,10 +103,16 @@ export const playQueueIndexNatively = async (
     return false;
 };
 
-/** JS-side queue advance (native's advance failed or JS owns this queue). */
-export const advanceQueue = async (ctx: NativePlaybackContext): Promise<void> => {
+/**
+ * JS-side queue advance (native's advance failed or JS owns this queue), to
+ * the next item or to [targetIndex]. Once per ended session.
+ */
+export const advanceQueue = async (
+    ctx: NativePlaybackContext,
+    targetIndex?: number,
+): Promise<void> => {
     const queue = getPlaybackQueue();
-    const nextIndex = queue ? queue.index + 1 : -1;
+    const nextIndex = queue ? (targetIndex ?? queue.index + 1) : -1;
     const nextItem = queue?.items[nextIndex];
     if (!queue || !nextItem) {
         return;
@@ -157,6 +163,41 @@ export const advanceQueue = async (ctx: NativePlaybackContext): Promise<void> =>
     }
 };
 
+/**
+ * What follows a cast item that finished. A Cast receiver plays one item at a
+ * time and nothing native steps a cast queue (local playback advances
+ * natively, or asks through the navigation request below), so without this a
+ * cast queue stopped after its first song. Repeat applies to music only, as
+ * on the phone.
+ */
+export const continueCastQueueAfterEnded = async (ctx: NativePlaybackContext): Promise<void> => {
+    const queue = getPlaybackQueue();
+    const snapshot = ctx.playbackSnapshotRef.current;
+    if (!queue || !snapshot) {
+        return;
+    }
+    const repeat = snapshot.item.source === 'music' ? getAppSession().repeatMode : 'off';
+    const target =
+        repeat === 'one'
+            ? queue.index
+            : queue.index + 1 < queue.items.length
+              ? queue.index + 1
+              : repeat === 'all'
+                ? 0
+                : -1;
+    if (target >= 0) {
+        await advanceQueue(ctx, target);
+        return;
+    }
+    // The end of the queue: the next chapter or episode beyond it. Once: the
+    // receiver repeats its finished state with every status update.
+    if (ctx.lastAdvancedFromSessionRef.current === snapshot.sessionId) {
+        return;
+    }
+    ctx.lastAdvancedFromSessionRef.current = snapshot.sessionId;
+    await ctx.navigateRef.current?.(1);
+};
+
 export const catchUpQueueAfterForeground = async (ctx: NativePlaybackContext): Promise<void> => {
     const queue = getPlaybackQueue();
     if (!queue) {
@@ -167,33 +208,23 @@ export const catchUpQueueAfterForeground = async (ctx: NativePlaybackContext): P
         const event = await getAndroidPlaybackStatus();
         syncPlaybackFromNativeEvent(ctx, event);
 
-        // Recover a stream the native player gave up on. A long screen-off
-        // network outage (e.g. a podcast playing in a pocket) can exhaust the
-        // player's reconnect budget — it stops and goes idle while JS, frozen
-        // by Doze, still believes the track is playing. Neither side resumes
-        // on its own, so the user returns to dead audio that "just sits
-        // there." When we come back to the foreground and find the player
-        // idle/errored under an item we last saw PLAYING, re-prepare it from
-        // the last known position so playback simply picks back up. Paused or
-        // ended items are deliberately left alone — a paused track resumes via
-        // the play button, never unprompted on unlock.
+        // The player stopped while JS slept: the system ended the playback
+        // service, or it was stopped from the notification. Native's own
+        // recovery waits out a lost network or server by itself (showing
+        // waiting_for_network), so a stop here is meant or final. Say so —
+        // starting the sound again unasked on unlock is not what anybody
+        // wants; Play picks it up from where it was. (An error is already
+        // shown: hydration adopted it.)
         const snapshot = ctx.playbackSnapshotRef.current;
-        const jsState = getAndroidPlaybackState();
-        const wasPlaying =
-            jsState.status === 'playing' ||
-            jsState.status === 'buffering' ||
-            jsState.status === 'loading';
-        if (snapshot && wasPlaying && (event.status === 'idle' || event.status === 'error')) {
-            // `wasPlaying` already narrowed jsState to a non-idle state, so
-            // positionMs is the last playhead JS saw before Doze froze it.
-            const positionMs = jsState.positionMs ?? 0;
-            const resumeSeconds = positionMs > 0 ? Math.floor(positionMs / 1000) : 0;
-            await playQueuedItem(
-                ctx,
-                withResumePosition(snapshot.item, resumeSeconds),
-                queue.items,
-                queue.index,
-                { skipResumeRefresh: true },
+        if (snapshot && event.status === 'idle') {
+            setAndroidPlaybackState((current) =>
+                current.status === 'idle' ||
+                current.sessionId !== snapshot.sessionId ||
+                (current.status !== 'playing' &&
+                    current.status !== 'buffering' &&
+                    current.status !== 'loading')
+                    ? current
+                    : { ...current, message: undefined, status: 'paused' },
             );
             return;
         }

@@ -8,14 +8,15 @@ import type { AndroidQueuePlaylistOrigin } from '../../state/playback-queue-stor
 export type PlaybackSnapshot = { item: MobilePlayableAudio; sessionId: string };
 
 export type AndroidPlayItemOptions = {
-    /** samo audiobook: open stream at this book-global second (skips server resume overlay). */
-    bookStartSeconds?: number;
     /** Started from a playlist this user may edit — see AndroidQueuePlaylistOrigin. */
     editablePlaylist?: AndroidQueuePlaylistOrigin;
     /** Started from the Explore drop playlist — see AndroidPlaybackQueue. */
     isExploPlaylist?: boolean;
     omitTrackRecentlyPlayed?: boolean;
-    /** Queue auto-advance / next file — do not overlay ABS saved book progress. */
+    /**
+     * The item's own start position is the one to use (a chapter tap, a seek, a
+     * queue step, a resume already looked up): no saved-progress lookup.
+     */
     skipResumeRefresh?: boolean;
     samoPlaylistId?: string;
     shuffled?: boolean;
@@ -49,10 +50,8 @@ export type NativePlaybackContext = {
      * our item.
      */
     pendingItemSessionRef: MutableRefObject<null | string>;
-    playbackRecoveryAttemptRef: MutableRefObject<number>;
     playbackSequenceRef: MutableRefObject<number>;
     playbackSnapshotRef: MutableRefObject<null | PlaybackSnapshot>;
-    playbackStartedAtRef: MutableRefObject<number>;
     queueAdvanceInFlightRef: MutableRefObject<boolean>;
     /**
      * Sessions JS deliberately skipped away from. After we start the next
@@ -71,10 +70,8 @@ export const createNativePlaybackContext = (): NativePlaybackContext => ({
     lastPlayedItemRef: { current: null },
     navigateRef: { current: null },
     pendingItemSessionRef: { current: null },
-    playbackRecoveryAttemptRef: { current: 0 },
     playbackSequenceRef: { current: 0 },
     playbackSnapshotRef: { current: null },
-    playbackStartedAtRef: { current: 0 },
     queueAdvanceInFlightRef: { current: false },
     retiredSessionsRef: { current: new Set<string>() },
     serverConnectionsRef: { current: null },

@@ -359,6 +359,9 @@ export interface SamoMusicBrowseResponse {
     artists?: SamoPaginatedResponse<SamoMusicArtist> | SamoMusicArtist[];
     playlists?: SamoPaginatedResponse<SamoMusicPlaylist> | SamoMusicPlaylist[];
     tracks?: SamoPaginatedResponse<SamoMusicTrack> | SamoMusicTrack[];
+    /** Entries in the whole view, all four lists together; a page is a slice
+     *  of artists, then albums, then tracks, then playlists. */
+    total?: number;
     view?: string;
 }
 

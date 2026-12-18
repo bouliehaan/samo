@@ -29,6 +29,7 @@ import { PlusGlyph } from './Glyphs';
 import { triggerImpact } from '../services/haptics';
 import { styles } from '../theme/styles';
 import { colors, spacing } from '../theme/tokens';
+import { describeError } from '../utils/error-message';
 
 export const EditPlaylistSheet = ({
     detail,
@@ -99,7 +100,7 @@ export const EditPlaylistSheet = ({
         } catch (error) {
             Alert.alert(
                 'Edit playlist',
-                error instanceof Error ? error.message : 'Failed to save playlist',
+                describeError(error, 'Failed to save playlist'),
             );
         } finally {
             setIsSaving(false);
@@ -125,9 +126,7 @@ export const EditPlaylistSheet = ({
                         } catch (error) {
                             Alert.alert(
                                 'Delete playlist',
-                                error instanceof Error
-                                    ? error.message
-                                    : 'Failed to delete playlist',
+                                describeError(error, 'Failed to delete playlist'),
                             );
                         } finally {
                             setIsSaving(false);
@@ -149,7 +148,7 @@ export const EditPlaylistSheet = ({
             setCoverFile(nextFile);
         } catch (error) {
             const message =
-                error instanceof Error ? error.message : 'Could not select a cover image.';
+                describeError(error, 'Could not select a cover image.');
             if (message.toLowerCase().includes('cancel')) {
                 return;
             }

@@ -1,14 +1,26 @@
 package app.samo.android.audio
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.facebook.react.bridge.ReadableMap
 import java.io.File
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+
+/**
+ * How often a playing item's position is written between its start, pause and
+ * end writes. A book or an episode resumes from it, so often. Nothing resumes a
+ * song mid-way, and a write every 20 s kept the phone's radio awake for as long
+ * as music played; one every 10 minutes is still well inside the hour after
+ * which the server forgets a play, so a long mix still counts as listened to.
+ */
+internal fun progressWriteIntervalMs(kind: String): Long =
+    if (kind == "music-track") 10 * 60_000L else 20_000L
 
 /**
  * Native playback progress writer. Replaces the JS-side `samo-playback-sync.ts`
@@ -37,7 +49,6 @@ import java.util.concurrent.TimeUnit
 internal object SamoProgressSync {
     private const val TAG = "SamoProgressSync"
     private const val POLL_INTERVAL_MS = 1_000L
-    private const val THROTTLE_MS = 20_000L
     /** Bounded retry for transient network failures on a write (esp. the final
      *  pause/end write, whose loss is what "forgot my spot" feels like). The
      *  backoff is SCHEDULED, never slept, so it can't back up the write queue. */
@@ -45,14 +56,24 @@ internal object SamoProgressSync {
     private const val RETRY_BACKOFF_MS = 1_500L
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val writeExecutor: ScheduledExecutorService =
+
+    /** The journal's own thread: quick file work only, so a resume read never
+     *  waits behind a PATCH that is waiting on a slow server. */
+    private val journalExecutor = Executors.newSingleThreadExecutor()
+
+    /** The PATCHes, which can each take seconds, and their retries. */
+    private val sendExecutor: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor()
+
+    @Volatile private var appContext: Context? = null
 
     private data class TrackContext(
         val kind: String,
         val targetId: String,
-        val serverUrl: String,
-        val bearer: String,
+        /** Whose progress this is. Resolved to an address and a token when a
+         *  write is sent, not when the track started: the server may have
+         *  moved to its other address since, or the user signed in again. */
+        val claim: SamoSessionCredentials.Claim,
         val playlistId: String?,
         /** Per-book progress offset for multi-file audiobooks; 0 otherwise. */
         val progressOffsetSeconds: Long,
@@ -123,13 +144,20 @@ internal object SamoProgressSync {
      * Point the durable journal at the app's private files dir and immediately
      * replay anything a previous process left unsent — i.e. a write that was
      * journaled but whose ack never arrived before a hard kill. Called once at
-     * engine construction; the work is enqueued on [writeExecutor] so it
+     * engine construction; the work is enqueued on [journalExecutor] so it
      * serializes with (and precedes) live writes.
      */
-    fun bindPersistence(filesDir: File) {
-        writeExecutor.execute {
+    fun bindPersistence(context: Context) {
+        val app = context.applicationContext
+        if (appContext == null) {
+            // A write held back because the server could not be reached goes
+            // out as soon as it answers again, not at the next app start.
+            SamoServerAddress.addListener { answered -> if (answered) replayPendingWrites(null) }
+        }
+        appContext = app
+        journalExecutor.execute {
             if (journal == null) {
-                journal = SamoProgressJournal(File(filesDir, "samo_progress_pending.json"))
+                journal = SamoProgressJournal(File(app.filesDir, "samo_progress_pending.json"))
             }
             replayPending()
         }
@@ -192,8 +220,7 @@ internal object SamoProgressSync {
         context.playlistId?.let { playlistId ->
             if (context.kind == "music-track") {
                 writeRaw(
-                    context.serverUrl,
-                    context.bearer,
+                    context.claim,
                     "music-playlist",
                     playlistId,
                     SamoServerClient.PlaybackPatch(touchLastPlayedAt = true),
@@ -291,8 +318,7 @@ internal object SamoProgressSync {
             if (completed && item.context.kind == "music-track") {
                 item.context.playlistId?.let { playlistId ->
                     writeRaw(
-                        item.context.serverUrl,
-                        item.context.bearer,
+                        item.context.claim,
                         "music-playlist",
                         playlistId,
                         SamoServerClient.PlaybackPatch(
@@ -311,10 +337,9 @@ internal object SamoProgressSync {
     private fun buildContext(item: ReadableMap): TrackContext? {
         val kind = item.getOptionalString("samoProgressKind")
         val targetId = item.getOptionalString("samoProgressTargetId")
-        val serverUrl = item.getOptionalString("serverUrl")
-        val bearer = item.getOptionalString("serverBearerToken")
+        val claim = item.samoCredentialClaim()
         if (kind.isNullOrBlank() || targetId.isNullOrBlank() ||
-            serverUrl.isNullOrBlank() || bearer.isNullOrBlank()
+            (claim.connectionKey.isNullOrBlank() && claim.serverUrl.isNullOrBlank())
         ) {
             return null
         }
@@ -323,8 +348,7 @@ internal object SamoProgressSync {
         return TrackContext(
             kind = kind,
             targetId = targetId,
-            serverUrl = serverUrl,
-            bearer = bearer,
+            claim = claim,
             playlistId = item.getOptionalString("samoPlaylistId"),
             progressOffsetSeconds = offsetSeconds.coerceAtLeast(0L),
         )
@@ -332,7 +356,7 @@ internal object SamoProgressSync {
 
     private fun maybeWriteThrottled(item: ActiveItem, positionMs: Long, durationMs: Long) {
         val now = SystemClock.uptimeMillis()
-        if (now - item.lastWriteMs < THROTTLE_MS) {
+        if (now - item.lastWriteMs < progressWriteIntervalMs(item.context.kind)) {
             return
         }
         writeForActive(
@@ -382,8 +406,7 @@ internal object SamoProgressSync {
         item.lastWriteMs = SystemClock.uptimeMillis()
 
         writeRaw(
-            context.serverUrl,
-            context.bearer,
+            context.claim,
             context.kind,
             context.targetId,
             patch,
@@ -392,66 +415,101 @@ internal object SamoProgressSync {
     }
 
     private fun writeRaw(
-        serverUrl: String,
-        bearer: String,
+        claim: SamoSessionCredentials.Claim,
         kind: String,
         targetId: String,
         patch: SamoServerClient.PlaybackPatch,
         reason: String,
     ) {
-        val stampMs = System.currentTimeMillis()
-        writeExecutor.execute {
+        val entry = SamoProgressJournal.PendingWrite(
+            connectionKey = claim.connectionKey,
+            serverUrl = claim.serverUrl.orEmpty(),
+            bearer = claim.credential.orEmpty(),
+            kind = kind,
+            targetId = targetId,
+            progressSeconds = patch.progressSeconds ?: 0L,
+            completed = patch.completed,
+            touchLastPlayedAt = patch.touchLastPlayedAt,
+            touchLastPositionAt = patch.touchLastPositionAt,
+            incrementPlayCount = patch.incrementPlayCount,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        journalExecutor.execute {
             // Journal BEFORE the attempt: a process-kill mid-write leaves the
             // position on disk for next-launch replay. The entry is KEPT after
             // the ack (flagged sent) so it doubles as the resume cache.
-            journal?.upsert(
-                SamoProgressJournal.PendingWrite(
-                    serverUrl = serverUrl,
-                    bearer = bearer,
-                    kind = kind,
-                    targetId = targetId,
-                    progressSeconds = patch.progressSeconds ?: 0L,
-                    completed = patch.completed,
-                    touchLastPlayedAt = patch.touchLastPlayedAt,
-                    touchLastPositionAt = patch.touchLastPositionAt,
-                    incrementPlayCount = patch.incrementPlayCount,
-                    updatedAtMs = stampMs,
-                ),
-            )
-            attemptOnce(serverUrl, bearer, kind, targetId, patch, reason, attempt = 0, stampMs = stampMs)
+            journal?.upsert(entry)
+            sendExecutor.execute {
+                attemptOnce(entry, claim, patch, reason, attempt = 0, replay = false, sessions = null)
+            }
         }
     }
 
+    /** [block] on the journal's thread, from the send thread. Quick: the journal
+     *  thread never waits on the network. */
+    private fun <T> journalRead(block: (SamoProgressJournal) -> T?): T? =
+        journalExecutor.submit(Callable { journal?.let(block) }).get()
+
+    private fun markSent(entry: SamoProgressJournal.PendingWrite) {
+        journalExecutor.execute { journal?.markSent(entry.kind, entry.targetId, entry.updatedAtMs) }
+    }
+
     /**
-     * One PATCH attempt, run on [writeExecutor]. On a network failure it
-     * RE-SCHEDULES itself with a growing backoff via [writeExecutor.schedule]
-     * rather than sleeping the thread, so a flaky write can't stall the writes
-     * queued behind it. A retry first checks it hasn't been SUPERSEDED by a newer
-     * write for the same item (compares the journal entry's stamp) — otherwise a
-     * stale retry could overwrite a newer position. Only network failures retry;
-     * Auth/Server are deterministic. On success the journal entry is flagged sent
-     * (kept as the resume value); on terminal failure it stays unsent for replay.
+     * One PATCH attempt, run on [sendExecutor], to the address and with the
+     * token the device holds for the item's server NOW: the server may have
+     * moved to its other address since the track started, or the user signed
+     * in again. On a network failure it RE-SCHEDULES itself with a growing
+     * backoff rather than sleeping the thread. A retry or a replay first checks
+     * that no newer write for the same item has been journaled since (a stale
+     * one must not overwrite a newer position). On success, or when the server
+     * refuses the write for good, the journal entry is flagged sent (kept as
+     * the resume value); otherwise it stays unsent for replay: when the server
+     * answers again, at sign-in, or at the next start.
      */
     private fun attemptOnce(
-        serverUrl: String,
-        bearer: String,
-        kind: String,
-        targetId: String,
+        entry: SamoProgressJournal.PendingWrite,
+        claim: SamoSessionCredentials.Claim,
         patch: SamoServerClient.PlaybackPatch,
         reason: String,
         attempt: Int,
-        stampMs: Long,
+        replay: Boolean,
+        sessions: SamoAuthMirror.Sessions?,
     ) {
-        if (attempt > 0) {
-            val current = journal?.resumeFor(kind, targetId)
-            if (current != null && current.updatedAtMs != stampMs) {
-                // A newer write owns this item now; drop the stale retry.
+        val kind = entry.kind
+        val targetId = entry.targetId
+        if (attempt > 0 || replay) {
+            val current = journalRead { it.resumeFor(kind, targetId) }
+            if (current == null || current.updatedAtMs != entry.updatedAtMs || !current.unsent) {
+                // A newer write owns this item now, or this one already went.
                 return
             }
         }
-        val result = SamoServerClient.patchPlayback(serverUrl, bearer, kind, targetId, patch)
+        val app = appContext ?: return
+        val resolution = if (sessions != null) {
+            SamoSessionCredentials.resolve(claim, sessions)
+        } else {
+            SamoSessionCredentials.resolve(app, claim)
+        }
+        val session = resolution as? SamoSessionCredentials.Resolution.Usable
+        if (session == null) {
+            Log.i(TAG, "$kind/$targetId: signed out of its server; kept for the next sign-in")
+            return
+        }
+        if (replay && attempt == 0) {
+            // Sent late: the server may have heard of a later position since,
+            // from another device, or this very write may have landed before
+            // the process died.
+            val serverAtMs = SamoServerClient.playbackPositionAtMs(
+                session.serverUrl, session.credential, kind, targetId,
+            )
+            if (serverAtMs != null && serverAtMs >= entry.updatedAtMs) {
+                markSent(entry)
+                return
+            }
+        }
+        val result = SamoServerClient.patchPlayback(session.serverUrl, session.credential, kind, targetId, patch)
         if (result is SamoServerClient.PatchResult.Success) {
-            journal?.markSent(kind, targetId)
+            markSent(entry)
             Log.d(
                 TAG,
                 "PATCH /api/v1/playback/$kind/$targetId ok reason=$reason " +
@@ -461,14 +519,14 @@ internal object SamoProgressSync {
             return
         }
         val failure = (result as SamoServerClient.PatchResult.Failed).reason
+        if (failure == SamoServerClient.PatchFailure.Rejected) {
+            // Sending it again would be refused again, at every start.
+            markSent(entry)
+            return
+        }
         if (failure == SamoServerClient.PatchFailure.Network && attempt < MAX_WRITE_RETRIES) {
-            writeExecutor.schedule(
-                {
-                    attemptOnce(
-                        serverUrl, bearer, kind, targetId, patch, reason,
-                        attempt = attempt + 1, stampMs = stampMs,
-                    )
-                },
+            sendExecutor.schedule(
+                { attemptOnce(entry, claim, patch, reason, attempt + 1, replay, sessions) },
                 RETRY_BACKOFF_MS * (attempt + 1),
                 TimeUnit.MILLISECONDS,
             )
@@ -482,25 +540,24 @@ internal object SamoProgressSync {
     }
 
     /**
-     * The device's sessions just changed ([SamoSessionCredentials.onSessionsChanged]):
-     * writes the journal still holds get another attempt now, each sent with
-     * the session the device holds for its server today rather than the bearer
-     * it was journaled with. Signing in again after a disconnect is exactly
-     * when that bearer died. A write for a server the device is signed out of
-     * stays journaled for a later sign-in.
+     * Writes the journal still holds get another attempt now. [sessions] are
+     * the device's sessions when they just changed
+     * ([SamoSessionCredentials.onSessionsChanged]): signing in again after a
+     * disconnect is exactly when the old token died. Null reads them.
      */
-    fun replayPendingWrites(sessions: SamoAuthMirror.Sessions) {
-        writeExecutor.execute { replayPending(sessions) }
+    fun replayPendingWrites(sessions: SamoAuthMirror.Sessions?) {
+        journalExecutor.execute { replayPending(sessions) }
     }
 
     /**
-     * Replay journaled writes left unsent: by a previous process, run on
-     * [writeExecutor] via [bindPersistence] before any live write, with each
-     * write's own bearer ([sessions] null); or after [replayPendingWrites].
-     * Play-count increments are NEVER replayed: patchPlayback isn't idempotent
-     * for them and the crashed write may already have been applied
-     * server-side. Position and completed ARE idempotent (last-writer-wins),
-     * so replaying them is safe.
+     * Replay journaled writes left unsent: by a previous process (run via
+     * [bindPersistence] before any live write), by a server that could not be
+     * reached, or by a session that had expired. Each goes out with the time
+     * it was taken rather than "now", and only if the server has not heard of
+     * a later position since. Play-count increments are NEVER replayed:
+     * patchPlayback isn't idempotent for them and the crashed write may
+     * already have been applied server-side. Position and completed ARE
+     * idempotent (last-writer-wins), so replaying them is safe.
      */
     private fun replayPending(sessions: SamoAuthMirror.Sessions? = null) {
         val j = journal ?: return
@@ -508,26 +565,20 @@ internal object SamoProgressSync {
         if (pendings.isEmpty()) return
         Log.i(TAG, "Replaying ${pendings.size} pending progress write(s)")
         for (p in pendings) {
-            val serverUrl: String
-            val bearer: String
-            if (sessions == null) {
-                serverUrl = p.serverUrl
-                bearer = p.bearer
-            } else {
-                val claim = SamoSessionCredentials.Claim(serverUrl = p.serverUrl, credential = p.bearer)
-                val session = SamoSessionCredentials.resolve(claim, sessions)
-                    as? SamoSessionCredentials.Resolution.Usable ?: continue
-                serverUrl = session.serverUrl
-                bearer = session.credential
-            }
+            val claim = SamoSessionCredentials.Claim(
+                connectionKey = p.connectionKey,
+                serverUrl = p.serverUrl.ifBlank { null },
+                credential = p.bearer.ifBlank { null },
+            )
             val patch = SamoServerClient.PlaybackPatch(
                 progressSeconds = p.progressSeconds,
                 completed = p.completed,
-                touchLastPlayedAt = p.touchLastPlayedAt,
-                touchLastPositionAt = p.touchLastPositionAt,
-                incrementPlayCount = false,
+                lastPositionAtMs = p.updatedAtMs.takeIf { p.touchLastPositionAt },
+                lastPlayedAtMs = p.updatedAtMs.takeIf { p.touchLastPlayedAt },
             )
-            attemptOnce(serverUrl, bearer, p.kind, p.targetId, patch, "replay", attempt = 0, stampMs = p.updatedAtMs)
+            sendExecutor.execute {
+                attemptOnce(p, claim, patch, "replay", attempt = 0, replay = true, sessions = sessions)
+            }
         }
     }
 
@@ -535,7 +586,7 @@ internal object SamoProgressSync {
      * Resume fallback for a flaky LAN: hands back the latest LOCALLY-known book
      * position for an item so JS can resume there when the live server read
      * fails, instead of restarting the book at 0 (and then overwriting the good
-     * server position). Reads the journal on [writeExecutor] (its only safe
+     * server position). Reads the journal on [journalExecutor] (its only safe
      * thread); [callback] gets null seconds when nothing is cached.
      */
     fun getResumeSeconds(kind: String, targetId: String, callback: (Long?, Boolean) -> Unit) =
@@ -547,7 +598,7 @@ internal object SamoProgressSync {
      * older one. [callback] gets null when nothing is cached.
      */
     fun getResumeEntry(kind: String, targetId: String, callback: (SamoProgressJournal.PendingWrite?) -> Unit) {
-        writeExecutor.execute {
+        journalExecutor.execute {
             val entry = journal?.resumeFor(kind, targetId)
             Log.d(
                 TAG,

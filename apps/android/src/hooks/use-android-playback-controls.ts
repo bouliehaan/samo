@@ -27,12 +27,9 @@ import {
     setAndroidPlaybackState,
 } from '../state/playback-store';
 import { clamp } from '../utils/math';
+import { findLocalPlaybackUri } from '../utils/offline-playback';
 import { resolvePlaybackResumeItem } from '../utils/playback-recovery';
-import {
-    getResumePositionSeconds,
-    refreshPlayableResumeFromServerBounded,
-    withResumePosition,
-} from '../utils/playback-resume';
+import { withResumePosition } from '../utils/playback-resume';
 import {
     getSamoFileBookSpanSeconds,
     getSamoFilePositionMs,
@@ -49,6 +46,7 @@ import {
     getTimelinePositionSeconds,
     isLivePlayback,
 } from '../utils/playback-time';
+import { describeError } from '../utils/error-message';
 
 export interface AndroidPlaybackControls {
     handleCycleRepeatMode: () => void;
@@ -103,22 +101,20 @@ export function useAndroidPlaybackControls(options: {
                 return false;
             }
 
-            // A long single-file VBR MP3 can't be seeked accurately by the player —
-            // its Xing table lands chapter taps 20-70s off, mid-sentence. Reload the
-            // stream pre-positioned at the exact second via the server's frame-accurate
-            // seek instead of a native seekTo: progressOffsetSeconds becomes the
-            // book-time at the stream's start, which preparePlaybackItemForNative encodes
-            // into the URL (progressSeconds=) and which makes playQueuedItem skip the
-            // player's own broken seek. This also avoids the backward-seek freeze (a
-            // fresh range request, no scan). M4B/AAC and multi-file rips are left on the
-            // native path — their seeking is already accurate.
-            if (shouldServerSeekAudiobookMp3(fileItem)) {
+            // A long VBR MP3 streamed from the server can't be seeked accurately by
+            // the player: its Xing table lands chapter taps 20-70s off, mid-sentence.
+            // Reload it at the target instead, and playQueuedItem has the server open
+            // the stream pre-positioned at the exact second (a fresh range request, so
+            // no backward-seek freeze either). A copy on the phone is seeked by the
+            // player, which reads a local MP3 accurately. M4B/AAC seek correctly.
+            if (
+                shouldServerSeekAudiobookMp3(fileItem) &&
+                (await findLocalPlaybackUri(fileItem)) === null
+            ) {
+                const { initialPositionSeconds: _start, ...file } = fileItem;
+                const seconds = target.filePositionMs / 1000;
                 await playQueuedItem(
-                    {
-                        ...fileItem,
-                        initialPositionSeconds: 0,
-                        progressOffsetSeconds: Math.max(0, target.bookPositionSeconds),
-                    },
+                    seconds > 0 ? { ...file, initialPositionSeconds: seconds } : file,
                     queue.items,
                     target.queueIndex,
                     { skipResumeRefresh: true },
@@ -293,7 +289,7 @@ export function useAndroidPlaybackControls(options: {
 
                 return {
                     ...current,
-                    message: error instanceof Error ? error.message : 'Seek failed',
+                    message: describeError(error, 'Seek failed'),
                     // Seek failed: release the optimistic hold so the bar can
                     // follow whatever position the engine reports next instead
                     // of being pinned to a target we never reached.
@@ -310,31 +306,22 @@ export function useAndroidPlaybackControls(options: {
     const handleSeekPlaybackRef = useRef(handleSeekPlayback);
     handleSeekPlaybackRef.current = handleSeekPlayback;
 
+    // playQueuedItem looks up where the item was left (the live playhead when
+    // it is the item on screen, else the saved spot), once and bounded.
     const restartPlaybackItem = useCallback(
         async (item: MobilePlayableAudio) => {
-            const playbackState = getAndroidPlaybackState();
-            // Bounded: a slow server may cost us the cross-device resume
-            // overlay, but it must never make the play button look dead.
-            const itemWithServerProgress = await refreshPlayableResumeFromServerBounded(
-                item,
-                serverConnection,
-            );
-            const itemToPlay = withResumePosition(
-                itemWithServerProgress,
-                getResumePositionSeconds(itemWithServerProgress, playbackState),
-            );
             const queue = getPlaybackQueue();
             const queueIndex =
                 queue?.items.findIndex((candidate) => candidate.id === item.id) ?? -1;
 
             if (queue && queueIndex >= 0) {
-                await playQueuedItem(itemToPlay, queue.items, queueIndex);
+                await playQueuedItem(item, queue.items, queueIndex);
                 return;
             }
 
-            await playQueuedItem(itemToPlay, [item], 0);
+            await playQueuedItem(item, [item], 0);
         },
-        [playQueuedItem, serverConnection],
+        [playQueuedItem],
     );
 
     const handleTogglePlayback = useCallback(async () => {
@@ -359,11 +346,14 @@ export function useAndroidPlaybackControls(options: {
                 playbackState.status === 'waiting_for_network'
             ) {
                 await pauseAndroidAudio();
-                setAndroidPlaybackState({
-                    ...playbackState,
-                    message: undefined,
-                    status: 'paused',
-                });
+                // From the state as it is now: a track change may have landed
+                // during the await, and the state read before it would put the
+                // old track back on screen.
+                setAndroidPlaybackState((current) =>
+                    current.status === 'idle' || current.sessionId !== playbackState.sessionId
+                        ? current
+                        : { ...current, message: undefined, status: 'paused' },
+                );
 
                 // Kotlin's Player.Listener.onIsPlayingChanged catches the
                 // true→false edge and tells SamoProgressSync to flush the final
@@ -408,14 +398,18 @@ export function useAndroidPlaybackControls(options: {
                 return;
             }
 
-            setAndroidPlaybackState({
-                ...playbackState,
-                bitPerfect: event.bitPerfect ?? playbackState.bitPerfect,
-                durationMs: getPlaybackEventDurationMs(event, playbackState.item),
-                message: event.message ?? playbackState.message,
-                positionMs: event.positionMs ?? playbackState.positionMs,
-                status: getActivePlaybackStatus(event.status, 'playing'),
-            });
+            setAndroidPlaybackState((current) =>
+                current.status === 'idle' || current.sessionId !== playbackState.sessionId
+                    ? current
+                    : {
+                          ...current,
+                          bitPerfect: event.bitPerfect ?? current.bitPerfect,
+                          durationMs: getPlaybackEventDurationMs(event, current.item),
+                          message: event.message ?? current.message,
+                          positionMs: event.positionMs ?? current.positionMs,
+                          status: getActivePlaybackStatus(event.status, 'playing'),
+                      },
+            );
 
             // Native can report idle while JS still shows paused after a failed stream.
             const statusCheck = await getAndroidPlaybackStatus().catch(() => null);
@@ -429,11 +423,15 @@ export function useAndroidPlaybackControls(options: {
                 }
             }
         } catch (error) {
-            setAndroidPlaybackState({
-                ...playbackState,
-                message: error instanceof Error ? error.message : 'Playback command failed',
-                status: 'error',
-            });
+            setAndroidPlaybackState((current) =>
+                current.status === 'idle' || current.sessionId !== playbackState.sessionId
+                    ? current
+                    : {
+                          ...current,
+                          message: describeError(error, 'Playback command failed'),
+                          status: 'error',
+                      },
+            );
         }
     }, [lastPlayedItem, playbackSnapshotRef, restartPlaybackItem]);
 

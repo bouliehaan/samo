@@ -7,16 +7,11 @@ import { getAndroidPlaybackState, setAndroidPlaybackState } from '../../state/pl
 import { buildPlaybackProgressContextFromPlayable } from '../../utils/playback-progress-math';
 import { reducePlaybackStateFromEvent } from '../../utils/playback-reduce';
 import {
-    getResumePositionSeconds,
-    shouldAutoRecoverPlayback,
-    withResumePosition,
-} from '../../utils/playback-resume';
-import {
     getActivePlaybackStatus,
     resolvePlaybackProgressFromEvent,
 } from '../../utils/playback-time';
 import { type NativePlaybackContext, type PlaybackSnapshot } from './context';
-import { playQueuedItem } from './play-item';
+import { continueCastQueueAfterEnded } from './queue-navigation';
 
 export const shouldAcceptPlaybackEvent = (
     ctx: NativePlaybackContext,
@@ -175,12 +170,10 @@ export const syncPlaybackFromNativeEvent = (
 
 /**
  * The live native→JS event pipeline: gate each event, fast-path steady-state
- * position ticks, reconcile transitions, and drive the ended / error recovery
- * paths. Returns the unsubscribe (also clears any armed recovery timer).
+ * position ticks, reconcile transitions, and step a cast queue at an item's
+ * end. Returns the unsubscribe.
  */
 export const attachNativeAudioEventSubscription = (ctx: NativePlaybackContext): (() => void) => {
-    let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
-
     const subscription = subscribeToAndroidAudioEvents((event) => {
         const snapshot = ctx.playbackSnapshotRef.current;
 
@@ -224,10 +217,6 @@ export const attachNativeAudioEventSubscription = (ctx: NativePlaybackContext): 
 
         syncPlaybackFromNativeEvent(ctx, event);
 
-        if (event.status === 'playing') {
-            ctx.playbackRecoveryAttemptRef.current = 0;
-        }
-
         // Per-track + per-playlist progress + scrobble writes are owned by
         // SamoProgressSync.kt (Kotlin owns progress sync). The native side
         // calls attach() at play, setPlaying() on the player listener, and
@@ -235,77 +224,18 @@ export const attachNativeAudioEventSubscription = (ctx: NativePlaybackContext): 
         // started/position/submitted writes whether JS is awake or
         // Doze-frozen.
 
-        if (event.status === 'ended') {
-            const queue = getPlaybackQueue();
-            const hasQueuedNext = queue != null && queue.index + 1 < queue.items.length;
-
-            // Within-queue advancement is owned natively for every
-            // mirrored queue (music plays as a full Media3 playlist;
-            // podcast / multi-file audiobook / mixed advance via
-            // SamoAudioEngine.requestQueueAdvanceFromEnded). The JS-side
-            // backstop for a failed native advance is the
-            // SamoAudioNavigationRequest subscription — not this handler.
-            if (
-                !hasQueuedNext &&
-                (snapshot.item.source === 'audiobook' || snapshot.item.source === 'podcast')
-            ) {
-                // End of the queue on a long-form item: step to the next
-                // episode/chapter beyond the queue via the registered
-                // handler.
-                void ctx.navigateRef.current?.(1);
-            }
+        // Local playback steps on natively at an item's end, and asks JS
+        // through the navigation request when it cannot (the end of the
+        // queue included); a second step from here skipped a chapter or an
+        // episode. A Cast receiver plays one item at a time: JS steps a cast
+        // queue.
+        if (event.status === 'ended' && ctx.castConnectedRef.current) {
+            void continueCastQueueAfterEnded(ctx);
         }
 
-        if (event.status === 'error') {
-            const playbackState = getAndroidPlaybackState();
-            const positionMs =
-                playbackState.status !== 'idle' ? playbackState.positionMs : undefined;
-            // SamoProgressSync.setPlaying(false) fires from the player
-            // listener on the isPlaying→false transition that accompanies
-            // an error, so the latest position is already written to the
-            // server. No JS-side write needed here anymore.
-
-            // Native SamoLiveReconnect already retries transient network
-            // errors. Only fall back to a full JS restart after that path
-            // surfaces an error, and never during the first seconds of a
-            // new session (avoids fighting native prepare/reconnect).
-            const elapsedMs = Date.now() - ctx.playbackStartedAtRef.current;
-            const nativeReconnectLikelyDone = elapsedMs > 12_000;
-
-            if (
-                nativeReconnectLikelyDone &&
-                shouldAutoRecoverPlayback(snapshot.item.source) &&
-                ctx.playbackRecoveryAttemptRef.current < 1
-            ) {
-                ctx.playbackRecoveryAttemptRef.current += 1;
-                setAndroidPlaybackState((current) =>
-                    current.status === 'idle'
-                        ? current
-                        : {
-                              ...current,
-                              message: 'Reconnecting…',
-                              status: 'buffering',
-                          },
-                );
-                recoveryTimer = setTimeout(() => {
-                    if (ctx.playbackSnapshotRef.current?.sessionId !== snapshot.sessionId) {
-                        return;
-                    }
-                    void playQueuedItem(
-                        ctx,
-                        withResumePosition(
-                            snapshot.item,
-                            positionMs && positionMs > 0
-                                ? Math.floor(positionMs / 1000)
-                                : getResumePositionSeconds(snapshot.item, playbackState),
-                        ),
-                        getPlaybackQueue()?.items,
-                        getPlaybackQueue()?.index,
-                    );
-                }, 1500);
-                return;
-            }
-        }
+        // An error is final when it gets here: native recovery has already
+        // retried what can be retried, and waits out a lost network by
+        // itself. It is shown, and Play starts the item again.
 
         setAndroidPlaybackState((current) =>
             reducePlaybackStateFromEvent(current, event, ctx.playbackSnapshotRef.current, {
@@ -314,10 +244,5 @@ export const attachNativeAudioEventSubscription = (ctx: NativePlaybackContext): 
         );
     });
 
-    return () => {
-        subscription.remove();
-        if (recoveryTimer) {
-            clearTimeout(recoveryTimer);
-        }
-    };
+    return () => subscription.remove();
 };

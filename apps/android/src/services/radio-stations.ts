@@ -4,6 +4,9 @@ import {
     type ServerAuthenticationResult,
 } from '@samo/core/server';
 
+import { describeError } from '../utils/error-message';
+import { samoFetch } from './samo-fetch';
+
 export interface AddAndroidRadioStationInput {
     authentication: ServerAuthenticationResult;
     homepageUrl?: string;
@@ -30,7 +33,7 @@ const addSamoRadioStation = async ({
     thumbnailFile,
     thumbnailUrl,
 }: AddAndroidRadioStationInput): Promise<AddAndroidRadioStationResult> => {
-    const station = await createSamoInternetRadioStation(fetch, authentication, {
+    const station = await createSamoInternetRadioStation(samoFetch, authentication, {
         homepageUrl,
         imageUrl: thumbnailUrl?.trim() || undefined,
         name: name.trim(),
@@ -50,7 +53,7 @@ const addSamoRadioStation = async ({
 
     try {
         await uploadSamoInternetRadioCover(
-            fetch,
+            samoFetch,
             authentication,
             station.id,
             thumbnailFile.blob,
@@ -61,10 +64,7 @@ const addSamoRadioStation = async ({
         return {
             imageUploaded: false,
             stationId: station.id,
-            warning:
-                error instanceof Error
-                    ? `Station was added, but thumbnail sync failed: ${error.message}`
-                    : 'Station was added, but thumbnail sync failed.',
+            warning: `Station was added, but its picture was not. ${describeError(error, 'The upload failed.')}`,
         };
     }
 };

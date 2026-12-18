@@ -21,7 +21,6 @@ class SamoDownloadsModule(
 
     init {
         SamoDownloads.init(reactContext)
-        SamoServerAddress.watch(reactContext)
         unsubscribe = SamoDownloads.subscribe { change ->
             // Only the rows that moved; the JS shim merges them into the copy
             // it read with list().
@@ -56,13 +55,23 @@ class SamoDownloadsModule(
 
     @ReactMethod
     fun enqueue(inputs: ReadableArray, promise: Promise) {
-        try {
-            val entries = (0 until inputs.size()).map { parseEntryInput(inputs.getMap(it)!!) }
-            val resolved = SamoDownloads.enqueue(reactContext, entries)
-            // How many are still to come, the rest being on the phone already.
-            promise.resolve(resolved.count { it.status != SamoDownloads.Status.Completed })
+        val entries = try {
+            (0 until inputs.size()).map { parseEntryInput(inputs.getMap(it)!!) }
         } catch (error: Exception) {
             promise.reject("SAMO_DOWNLOADS_ERROR", error.message, error)
+            return
+        }
+        // Answered from the IO thread: waiting for it here held up every other
+        // module's calls (play, pause) behind a whole album being queued.
+        SamoDownloads.enqueueAsync(reactContext, entries) { result ->
+            result
+                .onSuccess { resolved ->
+                    // How many are still to come, the rest being on the phone already.
+                    promise.resolve(resolved.count { it.status != SamoDownloads.Status.Completed })
+                }
+                .onFailure { error ->
+                    promise.reject("SAMO_DOWNLOADS_ERROR", error.message, error)
+                }
         }
     }
 

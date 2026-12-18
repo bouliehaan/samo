@@ -9,7 +9,9 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Native Samo stream URL operations. The engine asks two things of this:
@@ -38,7 +40,12 @@ import java.util.concurrent.Executors
  */
 internal object SamoNativeStreamUrl {
     private const val TAG = "SamoNativeStream"
-    private val refreshExecutor = Executors.newSingleThreadExecutor()
+    // Several at once: one thread made every tap wait behind the taps before
+    // it, each up to a connect timeout on a server that had gone. Results that
+    // arrive after a newer command are dropped by the engine's command id.
+    private val refreshExecutor =
+        ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS, LinkedBlockingQueue())
+            .apply { allowCoreThreadTimeOut(true) }
 
     enum class MintFailureReason {
         /** Could not reach the server (DNS, connect, read timeout). */

@@ -578,55 +578,6 @@ export const buildCatalogHomeContent = async (
 };
 
 /**
- * Mirror-derived Library "relevant" pool: the union the old network path
- * assembled from eleven requests (recently added / recently played / most
- * played albums+artists, playlists, audiobooks, podcasts), deduped by
- * type:id. Radio is intentionally absent — it isn't mirrored and the Library
- * surfaces don't depend on it.
- */
-export const loadCatalogLibraryRelevantItems = async (
-    authentication: ServerAuthenticationResult | null,
-): Promise<MobileHomeItem[]> => {
-    if (!authentication) {
-        return [];
-    }
-
-    const RELEVANT_LIMIT = 80;
-    const buckets: Array<[MobileHomeItemType, CatalogItemSort, 'asc' | 'desc']> = [
-        [MobileHomeItemType.ALBUM, 'added', 'desc'],
-        [MobileHomeItemType.ARTIST, 'added', 'desc'],
-        [MobileHomeItemType.ALBUM, 'lastPlayed', 'desc'],
-        [MobileHomeItemType.ARTIST, 'lastPlayed', 'desc'],
-        [MobileHomeItemType.ALBUM, 'playCount', 'desc'],
-        [MobileHomeItemType.ARTIST, 'playCount', 'desc'],
-        [MobileHomeItemType.PLAYLIST, 'title', 'asc'],
-        [MobileHomeItemType.AUDIOBOOK, 'added', 'desc'],
-        [MobileHomeItemType.PODCAST, 'title', 'asc'],
-    ];
-    // Parallel reads; the dedupe below walks results in bucket order, so the
-    // relevance ordering (first bucket wins the duplicate) is unchanged.
-    const results = await Promise.all(
-        buckets.map(([type, sort, direction]) =>
-            readCollection(authentication, type, { direction, limit: RELEVANT_LIMIT, sort }),
-        ),
-    );
-
-    const seen = new Set<string>();
-    const items: MobileHomeItem[] = [];
-    for (const bucket of results) {
-        for (const item of bucket) {
-            const key = `${item.type}:${item.id}`;
-            if (seen.has(key)) {
-                continue;
-            }
-            seen.add(key);
-            items.push(item);
-        }
-    }
-    return items;
-};
-
-/**
  * Ranked local search, hydrated. Song hits carry raw catalog_track payloads
  * and hydrate through the shared core track mapper (stream URLs need the auth
  * context); item hits are stored MobileHomeItems reshaped to search items.
