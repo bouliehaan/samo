@@ -38,8 +38,6 @@ export const store = new Store<any>({
         mediaSession: false,
         offline_mode: false,
         playbackType: 'local',
-        should_prompt_accessibility: true,
-        shown_accessibility_warning: false,
         window_enable_tray: true,
         window_exit_to_tray: false,
         window_minimize_to_tray: false,

@@ -43,6 +43,7 @@ import './features';
 
 import { BindingActions, HotkeyBindings } from '/@/shared/types/hotkeys';
 import { PlayerRepeat, PlayerStatus, PlayerType, TitleTheme } from '/@/shared/types/types';
+import { usesChromiumMediaKeys } from '/@/shared/utils/media-key-owner';
 
 protocol.registerSchemesAsPrivileged([{ privileges: { bypassCSP: true }, scheme: 'samo' }]);
 
@@ -618,16 +619,15 @@ async function createWindow(first = true): Promise<void> {
     }
 }
 
-// Disable Chromium's hardware media key handling when:
-// - Linux (MPRIS handles it instead)
-// - MPV playback (not supported)
-// - Windows/non-macOS desktop that hasn't opted into MediaSession
-// On macOS + WEB, always enable so Bluetooth headphone controls reach the app
-// via MPRemoteCommandCenter regardless of the MediaSession setting toggle.
+// Who gets the media keys is decided in one place: see usesChromiumMediaKeys.
 const enableMediaSession = store.get('mediaSession', false) as boolean;
 const playbackType = store.get('playbackType', PlayerType.WEB) as PlayerType;
-const shouldDisableMediaFeatures =
-    isLinux() || playbackType !== PlayerType.WEB || (!isMacOS() && !enableMediaSession);
+const shouldDisableMediaFeatures = !usesChromiumMediaKeys({
+    isLinux: isLinux(),
+    isMacOS: isMacOS(),
+    mediaSession: enableMediaSession,
+    playbackType,
+});
 
 const chromiumDisabledFeatures: string[] = [];
 // Fractional scaling on Wayland: https://github.com/bouliehaan/samo/issues/1271#issuecomment-4063326712

@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 
 import { usePlayerEvents } from '/@/renderer/features/player/audio-player/hooks/use-player-events';
 import { usePlayer } from '/@/renderer/features/player/context/player-context';
+import { isMpvEngineActive } from '/@/renderer/features/player/utils/resolve-playback-engine';
 import { useRadioPlayer, useRadioStore } from '/@/renderer/features/radio/hooks/use-radio-player';
 import { getNowPlayingSnapshot } from '/@/renderer/hooks/use-now-playing';
 import {
@@ -54,6 +55,8 @@ export const useMediaSession = () => {
     const player = usePlayer();
     const skip = useSkipButtons();
     const playbackType = useSettingsStore((state) => state.playback.type);
+    const engine = usePlaybackOwnerStore((state) => state.session.engine);
+    const source = usePlaybackOwnerStore((state) => state.source);
 
     // Still needed as React state to trigger the radio ICY metadata refresh effect.
     const { isPlaying: isRadioPlaying, metadata: radioMetadata } = useRadioPlayer();
@@ -75,14 +78,14 @@ export const useMediaSession = () => {
             return true;
         }
 
-        // On macOS + WEB, always enable so Bluetooth headphone buttons work via
-        // MPRemoteCommandCenter regardless of the MediaSession setting toggle.
-        if (utils?.isMacOS() && playbackType === PlayerType.WEB) {
-            return true;
+        // On macOS whoever makes the sound answers the media keys and headphone
+        // buttons. mpv does that itself for music; everything else is ours.
+        if (utils?.isMacOS()) {
+            return !isMpvEngineActive({ engine, isDesktop: true, playbackType, source });
         }
 
         return Boolean(mediaSessionEnabled && playbackType === PlayerType.WEB);
-    }, [mediaSessionEnabled, playbackType]);
+    }, [engine, mediaSessionEnabled, playbackType, source]);
 
     useEffect(() => {
         isMediaSessionEnabledRef.current = isMediaSessionEnabled;
@@ -98,6 +101,8 @@ export const useMediaSession = () => {
             mediaSession.setActionHandler('stop', null);
             mediaSession.setActionHandler('seekbackward', null);
             mediaSession.setActionHandler('seekforward', null);
+            mediaSession.metadata = null;
+            mediaSession.playbackState = 'none';
 
             return;
         }
@@ -196,6 +201,11 @@ export const useMediaSession = () => {
             debouncedUpdateMetadata.cancel();
         };
     }, [debouncedUpdateMetadata]);
+
+    // Taking over from mpv: the source change itself came before we were enabled.
+    useEffect(() => {
+        if (isMediaSessionEnabled) debouncedUpdateMetadata();
+    }, [isMediaSessionEnabled, debouncedUpdateMetadata]);
 
     // Trigger metadata refresh when radio ICY data or play state changes.
     useEffect(() => {

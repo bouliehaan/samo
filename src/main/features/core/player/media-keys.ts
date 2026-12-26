@@ -1,38 +1,23 @@
-import { BrowserWindow, globalShortcut, systemPreferences } from 'electron';
+import { BrowserWindow, globalShortcut } from 'electron';
 
 import { isLinux, isMacOS } from '../../../utils';
 import { store } from '../settings';
 
 import { PlayerType } from '/@/shared/types/types';
+import { usesChromiumMediaKeys } from '/@/shared/utils/media-key-owner';
 
 export const enableMediaKeys = (window: BrowserWindow | null) => {
-    if (isMacOS()) {
-        const shouldPrompt = store.get('should_prompt_accessibility', true) as boolean;
-        const shownWarning = store.get('shown_accessibility_warning', false) as boolean;
-        const trusted = systemPreferences.isTrustedAccessibilityClient(shouldPrompt);
-
-        if (shouldPrompt) {
-            store.set('should_prompt_accessibility', false);
-        }
-
-        if (!trusted && !shownWarning) {
-            window?.webContents.send('toast-from-main', {
-                message:
-                    'samo is not a trusted accessibility client. Media keys will not work until this setting is changed',
-                type: 'warning',
-            });
-            store.set('shown_accessibility_warning', true);
-        }
-    }
-
     const enableMediaSession = store.get('mediaSession', false) as boolean;
     const playbackType = store.get('playbackType', PlayerType.WEB) as PlayerType;
 
-    // On macOS + WEB, MediaSession owns all hardware remote events (including Bluetooth
-    // headphone buttons via MPRemoteCommandCenter). globalShortcut only handles keyboard HID
-    // events and would conflict with MediaSession if registered simultaneously.
-    const useGlobalShortcut =
-        isLinux() || playbackType !== PlayerType.WEB || (!isMacOS() && !enableMediaSession);
+    // Registering both would make every press count twice. On macOS this also means no
+    // accessibility permission, which every new build of the app would lose again.
+    const useGlobalShortcut = !usesChromiumMediaKeys({
+        isLinux: isLinux(),
+        isMacOS: isMacOS(),
+        mediaSession: enableMediaSession,
+        playbackType,
+    });
 
     if (useGlobalShortcut) {
         globalShortcut.register('MediaStop', () => {
