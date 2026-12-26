@@ -17,8 +17,6 @@ import {
     getSamoMusicPlaylist,
     getSamoPodcastEpisode,
     getSamoPodcastShow,
-    listSamoCatalogRecentlyAdded,
-    type SamoRecentlyAddedEntry,
     listSamoAudiobooks,
     listSamoInternetRadioStations,
     listSamoMusicAlbums,
