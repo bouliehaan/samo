@@ -56,7 +56,7 @@ export const getFeedEntryProgressFraction = (entry: SamoPodcastFeedEntry) => {
         return 1;
     }
 
-    const duration = entry.episode.duration;
+    const duration = entry.episode.durationSeconds ?? entry.episode.duration;
     const position = progress?.progressSeconds;
     if (!duration || !position || position <= 0) {
         return undefined;

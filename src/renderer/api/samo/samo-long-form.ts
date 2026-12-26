@@ -142,15 +142,17 @@ export const samoPodcastEpisodeToAbsEpisode = (
 ): LongFormPodcastEpisode => {
     const progress = episode.progress ?? episode.playback;
     const progressSeconds = progress?.progressSeconds;
+    // samo-server sends `durationSeconds`; without it the seek bar has no length.
+    const episodeSeconds = episode.durationSeconds ?? episode.duration;
 
     return {
         audioFile: {
-            duration: episode.duration,
+            duration: episodeSeconds,
             mimeType: episode.enclosureType ?? episode.audioFiles?.[0]?.mimeType,
         },
         completed: progress?.completed,
         description: episode.description,
-        duration: episode.duration,
+        duration: episodeSeconds,
         id: episode.id,
         progressSeconds,
         publishedAt: episode.publishedAt ? Date.parse(episode.publishedAt) : undefined,

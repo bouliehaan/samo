@@ -603,7 +603,7 @@ export const normalizeSamoPodcastEpisodeAsSong = (
         createdAt: episode.publishedAt ?? new Date(0).toISOString(),
         discNumber: 1,
         discSubtitle: null,
-        duration: (episode.duration ?? 0) * 1000,
+        duration: (episode.durationSeconds ?? episode.duration ?? 0) * 1000,
         explicitStatus: null,
         gain: null,
         genres: [],
