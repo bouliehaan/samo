@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 
 import { usePlayerEvents } from '/@/renderer/features/player/audio-player/hooks/use-player-events';
 import { usePlayer } from '/@/renderer/features/player/context/player-context';
+import { claimMediaKeys } from '/@/renderer/features/player/utils/claim-media-keys';
 import { isMpvEngineActive } from '/@/renderer/features/player/utils/resolve-playback-engine';
 import { useRadioPlayer, useRadioStore } from '/@/renderer/features/radio/hooks/use-radio-player';
 import { getNowPlayingSnapshot } from '/@/renderer/hooks/use-now-playing';
@@ -16,7 +17,7 @@ import {
 } from '/@/renderer/store';
 import { useAudiobookStore } from '/@/renderer/store/audiobook.store';
 import { usePlaybackOwnerStore } from '/@/renderer/store/playback-owner.store';
-import { subscribeCurrentTrack } from '/@/renderer/store/player.store';
+import { subscribeCurrentTrack, usePlayerStoreBase } from '/@/renderer/store/player.store';
 import { usePodcastStore } from '/@/renderer/store/podcast.store';
 import { PlayerStatus, PlayerType } from '/@/shared/types/types';
 
@@ -37,14 +38,17 @@ const getSeekPosition = () => {
     return useTimestampStoreBase.getState().timestamp;
 };
 
-const clampSeekPosition = (target: number) => {
+const getLongFormDuration = () => {
     const source = usePlaybackOwnerStore.getState().source;
-    const duration =
-        source === 'audiobook'
-            ? useAudiobookStore.getState().duration
-            : source === 'podcast'
-              ? usePodcastStore.getState().duration
-              : 0;
+
+    if (source === 'audiobook') return useAudiobookStore.getState().duration;
+    if (source === 'podcast') return usePodcastStore.getState().duration;
+
+    return 0;
+};
+
+const clampSeekPosition = (target: number) => {
+    const duration = getLongFormDuration();
     const floor = Math.max(0, target);
 
     return duration > 0 ? Math.min(duration, floor) : floor;
@@ -206,6 +210,15 @@ export const useMediaSession = () => {
     useEffect(() => {
         if (isMediaSessionEnabled) debouncedUpdateMetadata();
     }, [isMediaSessionEnabled, debouncedUpdateMetadata]);
+
+    // Something is on screen but paused, as after a launch: without this the play key
+    // opens Apple Music. mpv registers itself, and other systems have no such default.
+    useEffect(() => {
+        if (!utils?.isMacOS() || !isMediaSessionEnabled || !source) return undefined;
+        if (usePlayerStoreBase.getState().player.status === PlayerStatus.PLAYING) return undefined;
+
+        return claimMediaKeys({ duration: getLongFormDuration(), position: getSeekPosition() });
+    }, [isMediaSessionEnabled, source]);
 
     // Trigger metadata refresh when radio ICY data or play state changes.
     useEffect(() => {
