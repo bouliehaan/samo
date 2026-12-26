@@ -14,6 +14,7 @@ import {
     getGenreSongsById,
     getPlaylistSongsById,
 } from '/@/renderer/features/player/utils';
+import { startRestoredLongForm } from '/@/renderer/features/player/utils/start-restored-long-form';
 import { playlistsQueries } from '/@/renderer/features/playlists/api/playlists-api';
 import { songsQueries } from '/@/renderer/features/songs/api/songs-api';
 import {
@@ -620,6 +621,8 @@ export const PlayerProvider = ({ children }: { children: React.ReactNode }) => {
                 meta: { id },
             });
 
+            if (!id && startRestoredLongForm()) return;
+
             storeActions.mediaPlay(id);
         },
         [storeActions],
@@ -725,6 +728,8 @@ export const PlayerProvider = ({ children }: { children: React.ReactNode }) => {
         logFn.debug(logMsg[LogCategory.PLAYER].mediaTogglePlayPause, {
             category: LogCategory.PLAYER,
         });
+
+        if (startRestoredLongForm()) return;
 
         storeActions.mediaTogglePlayPause();
     }, [storeActions]);

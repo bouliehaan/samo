@@ -24,7 +24,6 @@ import {
 } from '/@/renderer/store';
 import {
     useAudiobookActions,
-    useAudiobookContentUrl,
     useAudiobookDuration,
     useAudiobookIsLoading,
     useAudiobookItem,
@@ -34,7 +33,6 @@ import {
 import { usePlaybackSource } from '/@/renderer/store/playback-owner.store';
 import {
     usePodcastActions,
-    usePodcastContentUrl,
     usePodcastDuration,
     usePodcastEpisode,
     usePodcastIsLoading,
@@ -289,16 +287,12 @@ const CenterPlayButton = ({ disabled }: { disabled?: boolean }) => {
     const { id: currentSongId } = usePlayerSongProperties(['id']) ?? {};
     const source = usePlaybackSource();
     const audiobookItem = useAudiobookItem();
-    const audiobookContentUrl = useAudiobookContentUrl();
     const audiobookIsLoading = useAudiobookIsLoading();
     const audiobookServer = useAudiobookServer();
-    const audiobookActions = useAudiobookActions();
     const podcastItem = usePodcastItem();
     const podcastEpisode = usePodcastEpisode();
-    const podcastContentUrl = usePodcastContentUrl();
     const podcastIsLoading = usePodcastIsLoading();
     const podcastServer = usePodcastServer();
-    const podcastActions = usePodcastActions();
 
     const status = usePlayerStatus();
     const { mediaTogglePlayPause } = usePlayer();
@@ -309,20 +303,6 @@ const CenterPlayButton = ({ disabled }: { disabled?: boolean }) => {
         (isAudiobookMode && audiobookIsLoading) || (isPodcastMode && podcastIsLoading);
     const canPlayAudiobook = Boolean(audiobookItem && audiobookServer);
     const canPlayPodcast = Boolean(podcastItem && podcastEpisode && podcastServer);
-
-    const handleClick = () => {
-        if (isAudiobookMode && !audiobookContentUrl && audiobookServer && audiobookItem) {
-            audiobookActions.play(audiobookServer, audiobookItem);
-            return;
-        }
-
-        if (isPodcastMode && !podcastContentUrl && podcastServer && podcastItem && podcastEpisode) {
-            podcastActions.play(podcastServer, podcastItem, podcastEpisode);
-            return;
-        }
-
-        mediaTogglePlayPause();
-    };
 
     if (isStartingLongForm) {
         return (
@@ -346,7 +326,7 @@ const CenterPlayButton = ({ disabled }: { disabled?: boolean }) => {
                       : currentSongId === undefined)
             }
             isPaused={status === PlayerStatus.PAUSED}
-            onClick={handleClick}
+            onClick={mediaTogglePlayPause}
         />
     );
 };
