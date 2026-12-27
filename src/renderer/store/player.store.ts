@@ -225,12 +225,29 @@ const claimMusicPlayback = () => {
     });
 };
 
+/**
+ * Adding to the queue is not a request to play: a podcast, audiobook or station that
+ * has the speakers keeps them, and the tracks wait behind it.
+ */
+const claimMusicUnlessBusy = () => {
+    const { source } = usePlaybackOwnerStore.getState();
+    if (source === null || source === 'music') {
+        claimMusicPlayback();
+    }
+};
+
+/** Tracks queued behind a podcast that has since stopped: none of them is current yet. */
+const isQueueWaiting = ({ player, queue }: Pick<PlayerState, 'player' | 'queue'>) => {
+    const { source } = usePlaybackOwnerStore.getState();
+    return (
+        player.index === -1 && queue.default.length > 0 && (source === null || source === 'music')
+    );
+};
+
 export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>()(
     persist(
         immer((set, get) => ({
             addToQueueByType: (items, playType, playSongId, context) => {
-                claimMusicPlayback();
-
                 // Fresh-start play types replace the listening intent. Default to
                 // `SONG_CONTEXT` so an old album/playlist context can't bleed into a
                 // single-track play; structured callers (album/playlist headers) pass
@@ -238,6 +255,12 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                 // for inserts) intentionally fall through and preserve the current
                 // context — adding "Play next" to an album doesn't end the album.
                 const isFreshStart = playType === Play.NOW || playType === Play.SHUFFLE;
+                if (isFreshStart) {
+                    claimMusicPlayback();
+                } else {
+                    claimMusicUnlessBusy();
+                }
+
                 if (isFreshStart) {
                     const nextContext = context ?? SONG_CONTEXT;
                     set((state) => {
@@ -350,6 +373,8 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
 
                 // If playSongId is provided, find the song and start playback on it
                 if (targetSongUniqueId) {
+                    claimMusicPlayback();
+
                     let playIndex: number | undefined;
                     set((state) => {
                         const queue = getQueueFromState(state);
@@ -494,6 +519,11 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                 });
             },
             mediaPlay: (id?: string) => {
+                if (!id && isQueueWaiting(get())) {
+                    get().mediaPlayByIndex(0);
+                    return;
+                }
+
                 if (id) {
                     claimMusicPlayback();
                 }
@@ -642,6 +672,11 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                 });
             },
             mediaTogglePlayPause: () => {
+                if (get().player.status !== PlayerStatus.PLAYING && isQueueWaiting(get())) {
+                    get().mediaPlayByIndex(0);
+                    return;
+                }
+
                 set((state) => {
                     if (state.player.status === PlayerStatus.PLAYING) {
                         state.player.status = PlayerStatus.PAUSED;
@@ -1119,14 +1154,13 @@ export type AddToQueueByUniqueId = {
 export type AddToQueueType = AddToQueueByPlayType | AddToQueueByUniqueId;
 
 export async function addToQueueByData(type: AddToQueueType, data: Song[]) {
-    claimMusicPlayback();
-
     const items = data.map(toQueueSong);
 
     if (typeof type === 'string') {
         usePlayerStoreBase.getState().addToQueueByType(items, type);
     } else {
         const normalizedEdge = type.edge === 'top' ? 'top' : 'bottom';
+        claimMusicUnlessBusy();
         usePlayerStoreBase.getState().addToQueueByUniqueId(items, type.uniqueId, normalizedEdge);
     }
 }

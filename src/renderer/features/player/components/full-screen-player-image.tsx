@@ -293,7 +293,7 @@ export const FullScreenPlayerImage = () => {
                     {isLongFormMode && (
                         <motion.div
                             animate="open"
-                            className="full-screen-player-image"
+                            className={clsx(styles.longForm, 'full-screen-player-image')}
                             custom={{ isOpen: true }}
                             exit="closed"
                             initial="closed"

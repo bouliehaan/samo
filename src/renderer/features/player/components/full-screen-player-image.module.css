@@ -6,6 +6,12 @@
     filter: drop-shadow(0 0 5px rgb(0 0 0 / 40%)) drop-shadow(0 0 5px rgb(0 0 0 / 40%));
 }
 
+/* Its cover is positioned inside it, so without a size of its own it is 0 by 0. */
+.long-form {
+    position: absolute;
+    inset: 0;
+}
+
 .censored.image {
     filter: blur(30px);
 }

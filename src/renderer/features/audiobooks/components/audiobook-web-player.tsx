@@ -6,6 +6,7 @@ import {
     pickSamoAudiobookFileIndex,
 } from '/@/renderer/api/samo/samo-audiobook-stream';
 import { WebMediaEngine } from '/@/renderer/features/player/audio-player/web-media-engine';
+import { playQueueAfterLongForm } from '/@/renderer/features/player/utils/play-queue-after-long-form';
 import {
     useAudiobookActions,
     useAudiobookContentUrl,
@@ -103,6 +104,7 @@ export function AudiobookWebPlayer() {
             }
         }
         release();
+        playQueueAfterLongForm();
     }, [currentFileIndex, files, isSamoAudiobook, release, switchToFileAtBookPosition]);
 
     return (

@@ -1,5 +1,6 @@
 import { parseSamoAudiobookStreamOffset } from '/@/renderer/api/samo/samo-audiobook-stream';
 import { WebMediaEngine } from '/@/renderer/features/player/audio-player/web-media-engine';
+import { playQueueAfterLongForm } from '/@/renderer/features/player/utils/play-queue-after-long-form';
 import {
     usePodcastActions,
     usePodcastContentUrl,
@@ -23,7 +24,10 @@ export function PodcastWebPlayer() {
             errorMessage="Podcast playback error. Check the stream URL or server connection."
             isActive={Boolean(contentUrl)}
             mode="abs-resume"
-            onEnded={() => release()}
+            onEnded={() => {
+                release();
+                playQueueAfterLongForm();
+            }}
             onError={() => {
                 usePodcastStore
                     .getState()
