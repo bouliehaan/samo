@@ -4,6 +4,7 @@ import { Badge, Group } from '@mantine/core';
 import { type AudioQualityBadgeTone, buildAudioQualityBadgeItems } from '@samo/core/audio-quality';
 import isElectron from 'is-electron';
 
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { usePlaybackSettings, usePlaybackType } from '/@/renderer/store';
 import { usePlaybackSource } from '/@/renderer/store/playback-owner.store';
 import { PlayerType } from '/@/shared/types/types';
@@ -58,6 +59,7 @@ export const AudioPathBadge = ({
     const { transcode } = usePlaybackSettings();
     const playbackType = usePlaybackType();
     const playbackSource = usePlaybackSource();
+    const macLook = useMacLook();
 
     if (!song || (playbackSource !== null && playbackSource !== 'music')) {
         return null;
@@ -69,6 +71,9 @@ export const AudioPathBadge = ({
         : transcode.enabled
           ? 'transcoded'
           : 'web-direct';
+
+    // Grey on the Mac: the words already say it, and colour is left to the artwork.
+    const toneOf = (tone: AudioQualityBadgeTone) => (macLook ? 'unknown' : tone);
 
     const items = buildAudioQualityBadgeItems({
         bitDepth: song.bitDepth,
@@ -91,8 +96,8 @@ export const AudioPathBadge = ({
                         key={`${item.label}-${index}`}
                         radius={inline ? 'xs' : 'sm'}
                         size="xs"
-                        styles={getToneStyles(item.tone)}
-                        variant={item.tone === 'neutral' ? 'light' : 'outline'}
+                        styles={getToneStyles(toneOf(item.tone))}
+                        variant={toneOf(item.tone) === 'neutral' ? 'light' : 'outline'}
                     >
                         {item.label}
                     </Badge>
@@ -112,8 +117,8 @@ export const AudioPathBadge = ({
                     key={`${item.label}-${index}`}
                     radius={inline ? 'xs' : 'sm'}
                     size={compact || inline ? 'xs' : 'lg'}
-                    styles={getToneStyles(item.tone)}
-                    variant={item.tone === 'neutral' ? 'light' : 'outline'}
+                    styles={getToneStyles(toneOf(item.tone))}
+                    variant={toneOf(item.tone) === 'neutral' ? 'light' : 'outline'}
                 >
                     {item.label}
                 </Badge>

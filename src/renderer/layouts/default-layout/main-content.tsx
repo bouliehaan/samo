@@ -12,6 +12,7 @@ import { ExpandedListItem } from '/@/renderer/components/item-list/expanded-list
 import { SectionPills } from '/@/renderer/features/navigation/components/section-pills';
 import { GlobalSearchBar } from '/@/renderer/features/search/components/global-search-bar';
 import { AppMenu } from '/@/renderer/features/titlebar/components/app-menu';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { FullScreenOverlay } from '/@/renderer/layouts/default-layout/full-screen-overlay';
 import { FullScreenVisualizerOverlay } from '/@/renderer/layouts/default-layout/full-screen-visualizer-overlay';
 import { LeftSidebar } from '/@/renderer/layouts/default-layout/left-sidebar';
@@ -263,6 +264,7 @@ function MainContentBody() {
 
 function ShellChromeControls() {
     const navigate = useNavigate();
+    const macLook = useMacLook();
 
     return (
         <>
@@ -292,15 +294,19 @@ function ShellChromeControls() {
                             aria-label="Open app menu"
                             className={clsx(
                                 styles['chrome-shell-button'],
-                                styles['chrome-logo-button'],
+                                !macLook && styles['chrome-logo-button'],
                             )}
                             type="button"
                         >
-                            <img
-                                alt="samo"
-                                className={styles['chrome-shell-logo']}
-                                src={samoLogoUrl}
-                            />
+                            {macLook ? (
+                                <Icon icon="ellipsisHorizontal" size="lg" />
+                            ) : (
+                                <img
+                                    alt="samo"
+                                    className={styles['chrome-shell-logo']}
+                                    src={samoLogoUrl}
+                                />
+                            )}
                         </button>
                     </DropdownMenu.Target>
                     <DropdownMenu.Dropdown>

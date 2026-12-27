@@ -14,6 +14,7 @@ import { WebAudioContext } from '/@/renderer/features/player/context/webaudio-co
 import { useSamoCatalogEvents } from '/@/renderer/features/shared/hooks/use-samo-catalog-events';
 import { useCheckForUpdates } from '/@/renderer/hooks/use-check-for-updates';
 import { useLyricsPrefetch } from '/@/renderer/hooks/use-lyrics-prefetch';
+import { useApplyMacLook } from '/@/renderer/hooks/use-mac-look';
 import { useNativeMenuSync } from '/@/renderer/hooks/use-native-menu-sync';
 import { useSyncSettingsToMain } from '/@/renderer/hooks/use-sync-settings-to-main';
 import { AppRouter } from '/@/renderer/router/app-router';
@@ -22,6 +23,7 @@ import { useAppTheme } from '/@/renderer/themes/use-app-theme';
 import { sanitizeCss } from '/@/renderer/utils/sanitize';
 import { WebAudio } from '/@/shared/types/types';
 import '/@/shared/styles/global.css';
+import '/@/renderer/styles/mac-look.css';
 import { PlayerProvider } from '/@/renderer/features/player/context/player-context';
 import { AudioPlayers } from '/@/renderer/features/player/components/audio-players';
 import { useCastPlaybackSync } from '/@/renderer/hooks/use-cast-playback-sync';
@@ -40,6 +42,7 @@ export const App = () => {
 
 const ThemedApp = () => {
     const { mode, theme } = useAppTheme();
+    useApplyMacLook();
 
     return (
         <MantineProvider forceColorScheme={mode} theme={theme}>

@@ -154,7 +154,7 @@ export const PodcastFeedCard = ({
                         style={{
                             background: isCompleted
                                 ? 'var(--theme-colors-primary)'
-                                : 'rgba(202, 160, 79, 0.85)',
+                                : 'var(--progress-fill, rgba(202, 160, 79, 0.85))',
                             borderRadius: 999,
                             width: `${progressFraction * 100}%`,
                         }}

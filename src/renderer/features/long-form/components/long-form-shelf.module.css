@@ -46,6 +46,6 @@
 .progress-bar {
     display: block;
     height: 100%;
-    background: rgb(202 160 79 / 85%);
+    background: var(--progress-fill, rgb(202 160 79 / 85%));
     border-radius: 999px;
 }

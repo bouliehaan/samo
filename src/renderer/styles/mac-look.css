@@ -1,0 +1,884 @@
+/*
+ * How samo looks as a Mac app: one see-through window split by hairlines instead of
+ * cards on black, one toolbar beside the traffic lights, the system font, and black,
+ * white and greys only, so the colour comes from the artwork.
+ *
+ * Every rule hangs off html[data-look='mac'] (hooks/use-mac-look.ts), so Linux, Windows
+ * and the web player are untouched. It names CSS-module classes the way the glassy theme
+ * does; mac-look.test.ts fails if one of them is renamed or removed.
+ *
+ * Nothing blurs the page itself, so panes must not overlap: what scrolls has to stop at
+ * the edge of its own pane, never run underneath a clear one.
+ */
+
+html[data-look='mac'] {
+    /* Near-black ink over the blurred desktop (main/window-blur.ts), thinnest in the
+       sidebar and thickest where you read. */
+    --pane-ink: var(--theme-colors-background);
+    --pane-sidebar: color-mix(in srgb, var(--pane-ink) 70%, transparent);
+    --pane-content: color-mix(in srgb, var(--pane-ink) 87%, transparent);
+    --pane-player: color-mix(in srgb, var(--pane-ink) 80%, transparent);
+    --pane-line: color-mix(in srgb, var(--theme-colors-foreground) 9%, transparent);
+    --pane-fill: color-mix(in srgb, var(--theme-colors-foreground) 7%, transparent);
+    --pane-fill-hover: color-mix(in srgb, var(--theme-colors-foreground) 11%, transparent);
+    --pane-fill-active: color-mix(in srgb, var(--theme-colors-foreground) 15%, transparent);
+    --pane-text: var(--theme-colors-foreground);
+    --pane-text-quiet: color-mix(in srgb, var(--theme-colors-foreground) 68%, transparent);
+    --pane-radius: 8px;
+    --progress-fill: color-mix(in srgb, var(--theme-colors-foreground) 70%, transparent);
+    --page-inset: 32px;
+    --toolbar-height: 52px;
+    --player-height: 80px;
+    --theme-heading-font-family: var(--theme-content-font-family);
+
+    background: transparent;
+}
+
+/* The app's own dark theme in neutral ink instead of blue-grey. Other themes keep their colours. */
+html[data-look='mac'][data-theme='defaultDark'] {
+    --theme-colors-background: #17141a;
+    --theme-colors-background-alternate: #121014;
+    --theme-colors-foreground: #f5f3f1;
+    --theme-colors-foreground-muted: #a9a4aa;
+    --theme-colors-surface: #252228;
+    --theme-colors-surface-foreground: #f5f3f1;
+}
+
+html[data-look='mac'][data-theme='defaultDark'][data-accent='default'] {
+    --mantine-primary-color-filled: #f5f3f1;
+    --theme-colors-primary: #f5f3f1 !important; /* set inline by use-app-theme */
+    --theme-colors-primary-contrast: #17141a;
+}
+
+html[data-look='mac'][data-theme='defaultLight'][data-accent='default'] {
+    --mantine-primary-color-filled: #17141a;
+    --theme-colors-primary: #17141a !important;
+    --theme-colors-primary-contrast: #fff;
+}
+
+/* System Settings › Accessibility › Display › Reduce transparency. */
+@media (prefers-reduced-transparency: reduce) {
+    html[data-look='mac'] {
+        --pane-sidebar: color-mix(in srgb, var(--pane-ink) 94%, white);
+        --pane-content: var(--pane-ink);
+        --pane-player: color-mix(in srgb, var(--pane-ink) 97%, white);
+    }
+}
+
+html[data-look='mac'] body {
+    background: transparent !important; /* index.html paints it black inline */
+}
+
+/* Frame: sidebar the full height of the window, the toolbar over the page. */
+
+html[data-look='mac'] .fs-default-layout-module-layout {
+    grid-template-rows: 0 calc(100dvh - var(--player-height)) var(--player-height);
+    background: transparent;
+}
+
+html[data-look='mac'] .fs-main-content-module-main-content-container {
+    grid-template-areas:
+        'sidebar chrome'
+        'sidebar body';
+    grid-template-rows: var(--toolbar-height) minmax(0, 1fr);
+    gap: 0;
+    padding: 0;
+    background: transparent;
+}
+
+html[data-look='mac'] .fs-main-content-module-right-expanded {
+    grid-template-areas:
+        'sidebar chrome chrome'
+        'sidebar body right-sidebar';
+}
+
+html[data-look='mac'] .fs-main-content-module-vertical-layout {
+    grid-template-areas:
+        'sidebar chrome'
+        'sidebar body'
+        'sidebar right-sidebar';
+    grid-template-rows: var(--toolbar-height) minmax(0, 1fr) var(--right-sidebar-height);
+}
+
+html[data-look='mac'] .fs-left-sidebar-module-container {
+    padding-top: var(--toolbar-height);
+    background: var(--pane-sidebar);
+    border-right: 1px solid var(--pane-line);
+    border-radius: 0;
+}
+
+/* The strip the traffic lights sit in moves the window. */
+html[data-look='mac'] .fs-left-sidebar-module-container::before {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    height: var(--toolbar-height);
+    content: '';
+    -webkit-app-region: drag;
+}
+
+html[data-look='mac'] .fs-sidebar-module-container,
+html[data-look='mac'] .fs-collapsed-sidebar-module-sidebar-container {
+    max-height: none;
+}
+
+html[data-look='mac'] .fs-main-content-module-main-content-body {
+    background: var(--pane-content);
+    border-radius: 0;
+}
+
+html[data-look='mac'] .fs-right-sidebar-module-right-sidebar-container {
+    background: var(--pane-player);
+    border-left: 1px solid var(--pane-line);
+    border-radius: 0;
+}
+
+html[data-look='mac'] .fs-right-sidebar-module-right-sidebar-container::after {
+    display: none;
+}
+
+html[data-look='mac'] .fs-player-bar-module-container {
+    background: var(--pane-player);
+    border-top: 1px solid var(--pane-line);
+}
+
+/* Toolbar: back and forward, where you are, search, menu. */
+
+html[data-look='mac'] .fs-main-content-module-chrome-row {
+    gap: 4px;
+    padding: 0 16px 0 12px;
+    background: var(--pane-content);
+    border-bottom: 1px solid var(--pane-line);
+}
+
+/* The search bar brings its own home button; without its wrappers both can take their
+   place in the toolbar. */
+html[data-look='mac'] .fs-global-search-bar-module-top-bar,
+html[data-look='mac'] .fs-global-search-bar-module-chrome-group {
+    display: contents;
+}
+
+html[data-look='mac'] .fs-main-content-module-chrome-navigation-controls {
+    position: static;
+    gap: 2px;
+    order: 0;
+    height: auto;
+    margin-right: 10px;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-home-button {
+    order: 1;
+}
+
+/* In a narrow window the sections give way, never the menu at the end. */
+html[data-look='mac'] .fs-section-pills-module-pills {
+    flex: 0 1 auto;
+    gap: 2px;
+    order: 2;
+    overflow: hidden;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-input-wrapper {
+    flex: 0 1 330px;
+    order: 3;
+    min-width: 84px;
+    margin-left: auto;
+}
+
+html[data-look='mac'] .fs-main-content-module-shell-chrome-controls {
+    order: 4;
+    margin-left: 6px;
+}
+
+html[data-look='mac'] .fs-main-content-module-chrome-shell-button,
+html[data-look='mac'] .fs-global-search-bar-module-home-button {
+    width: 30px;
+    height: 28px;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border: 0;
+    border-radius: var(--pane-radius);
+    transform: none;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-home-button svg {
+    width: 16px;
+    height: 16px;
+}
+
+html[data-look='mac'] .fs-section-pills-module-pill {
+    height: 28px;
+    padding: 0 11px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-main-content-module-chrome-shell-button:hover,
+html[data-look='mac'] .fs-global-search-bar-module-home-button:hover,
+html[data-look='mac'] .fs-section-pills-module-pill:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-section-pills-module-pill-active,
+html[data-look='mac'] .fs-section-pills-module-pill-active:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill-active);
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-input {
+    height: 30px;
+    padding: 0 30px;
+    text-overflow: ellipsis;
+    font-size: 13px;
+    background: var(--pane-fill);
+    border: 1px solid transparent;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-input:hover {
+    background: var(--pane-fill-hover);
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-input:focus {
+    border-color: color-mix(in srgb, var(--theme-colors-foreground) 30%, transparent);
+    box-shadow: none;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-left-icon {
+    left: 9px;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-left-icon svg {
+    width: 14px;
+    height: 14px;
+}
+
+html[data-look='mac'] .fs-global-search-bar-module-dropdown {
+    right: 0;
+    left: auto;
+    width: 440px;
+    border-color: var(--pane-line);
+    border-radius: 12px;
+}
+
+/* Sidebar */
+
+html[data-look='mac'] .fs-library-sidebar-module-header {
+    min-height: 32px;
+    padding: 0 12px 0 16px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-title-icon {
+    display: none;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-title {
+    font-size: 16px;
+    font-weight: 650;
+    color: var(--pane-text);
+    letter-spacing: -0.01em;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-filter-pills {
+    display: grid;
+    grid-template-columns: repeat(4, max-content);
+    gap: 2px;
+    justify-items: start;
+    padding: 8px 10px 4px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-filter-pill {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border-radius: 6px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-filter-pill:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-filter-pill-active,
+html[data-look='mac'] .fs-library-sidebar-module-filter-pill-active:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill-active);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-utility-row {
+    padding: 0 16px 4px 10px;
+    color: var(--pane-text-quiet);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-utility-row svg {
+    color: inherit;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-utility-sort {
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-list {
+    padding: 0 2px 12px 10px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 11px;
+    min-height: 52px;
+    padding: 6px 8px;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row:hover {
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-selected,
+html[data-look='mac'] .fs-library-sidebar-module-row-selected:hover {
+    background: var(--pane-fill-hover);
+}
+
+/* White is the only accent, so what is playing gets a dot rather than a colour. */
+html[data-look='mac'] .fs-library-sidebar-module-row-playing {
+    grid-template-columns: 40px minmax(0, 1fr) 6px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-playing::after {
+    width: 6px;
+    height: 6px;
+    content: '';
+    background: var(--pane-text);
+    border-radius: 50%;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-art {
+    width: 40px;
+    height: 40px;
+    background: var(--pane-fill);
+    border-radius: 5px;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-circle-art .fs-library-sidebar-module-row-art {
+    border-radius: 50%;
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-title {
+    font-size: 13px;
+    font-weight: 550;
+    color: var(--pane-text);
+}
+
+html[data-look='mac'] .fs-library-sidebar-module-row-subtitle {
+    font-size: 11px;
+    color: var(--pane-text-quiet);
+}
+
+/* The same dot in a list of songs. */
+html[data-look='mac']
+    .fs-title-column-module-name-container.fs-title-column-module-active::before,
+html[data-look='mac']
+    .fs-title-combined-column-module-title.fs-title-combined-column-module-active::before,
+html[data-look='mac']
+    .fs-title-artist-column-module-title.fs-title-artist-column-module-active::before {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-right: 8px;
+    vertical-align: middle;
+    content: '';
+    background: var(--pane-text);
+    border-radius: 50%;
+}
+
+/* Light over the pane, where the surface colour would be a dark slab. */
+html[data-look='mac']
+    .fs-item-table-list-column-module-data-row.fs-item-table-list-column-module-row-selected::before,
+html[data-look='mac']
+    .fs-item-table-list-column-module-data-row.fs-item-table-list-column-module-row-hover-highlight-enabled[data-row-hovered='true']::before {
+    background-color: var(--pane-fill-hover);
+    opacity: 1;
+}
+
+/* Pages */
+
+html[data-look='mac'] h1.fs-text-title-module-root {
+    font-size: 26px;
+    letter-spacing: -0.015em;
+}
+
+html[data-look='mac'] h2.fs-text-title-module-root {
+    font-size: 19px;
+    letter-spacing: -0.01em;
+}
+
+html[data-look='mac'] h3.fs-text-title-module-root {
+    font-size: 16px;
+}
+
+html[data-look='mac'] .fs-page-header-module-container {
+    background: transparent;
+}
+
+/* One left edge for every page. Grid and table cells bring 8px of their own, and the
+   scrollbar takes 12px on the right. */
+html[data-look='mac'] .fs-page-header-module-title-wrapper,
+html[data-look='mac'] .fs-filter-bar-module-filter-bar,
+html[data-look='mac'] .fs-library-header-module-library-header.fs-library-header-module-compact,
+html[data-look='mac'] .fs-radio-list-header-filters-module-toolbar,
+html[data-look='mac'] .fs-audiobook-detail-route-module-content,
+html[data-look='mac'] .fs-podcast-detail-route-module-content {
+    padding-right: var(--page-inset);
+    padding-left: var(--page-inset);
+}
+
+html[data-look='mac'] .fs-library-header-bar-module-header-container {
+    padding: 0;
+}
+
+html[data-look='mac'] .fs-radio-list-items-module-radio-list {
+    padding: 0 20px 0 8px;
+}
+
+/* Settings has no page header around its title bar, so it needs the room itself. */
+html[data-look='mac']
+    :not(.fs-page-header-module-title-wrapper)
+    > .fs-library-header-bar-module-header-container {
+    padding: 14px var(--page-inset) 0;
+}
+
+html[data-look='mac'] .fs-library-header-module-top-right {
+    right: var(--page-inset);
+}
+
+html[data-look='mac'] .fs-list-with-sidebar-container-module-content-container {
+    padding-right: calc(var(--page-inset) - 20px);
+    padding-left: calc(var(--page-inset) - 8px);
+}
+
+html[data-look='mac'] .fs-library-header-module-library-header {
+    min-height: 0;
+    padding-top: 32px;
+}
+
+/* The size is set inline, from the length of the title. */
+html[data-look='mac'] .fs-library-header-module-title {
+    font-size: 40px !important;
+    letter-spacing: -0.02em;
+}
+
+/* "Album", "Playlist": the line above the title. */
+html[data-look='mac'] .fs-library-header-module-metadata-section > :first-child:not(h1),
+html[data-look='mac'] .fs-library-header-module-metadata-section > :first-child:not(h1) * {
+    font-family: var(--theme-muted-font-family);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--pane-text-quiet);
+    letter-spacing: 0.06em;
+}
+
+/* The artwork's colour fades into the pane instead of ending in a line. */
+html[data-look='mac'] .fs-library-background-overlay-module-background-image-stack,
+html[data-look='mac'] .fs-library-background-overlay-module-background-overlay,
+html[data-look='mac'] .fs-library-background-overlay-module-overlay {
+    opacity: 0.75;
+    mask-image: linear-gradient(to bottom, black, transparent);
+}
+
+html[data-look='mac'] .fs-button-module-root[data-variant='toolbar'] {
+    height: 30px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-action-icon-module-root[data-variant='toolbar'] {
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    min-height: 30px;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-button-module-root[data-variant='default'],
+html[data-look='mac']
+    .fs-action-icon-module-root[data-variant='default']:not(.fs-play-button-module-text-button),
+html[data-look='mac'] .fs-text-input-module-input[data-variant='default'],
+html[data-look='mac'] .fs-number-input-module-input[data-variant='default'],
+html[data-look='mac'] .fs-password-input-module-input[data-variant='default'],
+html[data-look='mac'] .fs-select-module-input[data-variant='default'],
+html[data-look='mac'] .fs-multi-select-module-input {
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-button-module-root[data-variant='default']:hover,
+html[data-look='mac']
+    .fs-action-icon-module-root[data-variant='default']:not(
+        .fs-play-button-module-text-button
+    ):hover {
+    background: var(--pane-fill-hover);
+}
+
+html[data-look='mac'] .fs-search-input-module-container {
+    height: 30px;
+}
+
+html[data-look='mac'] .fs-search-input-module-container:not([data-expanded], [data-fill]) {
+    width: 30px;
+}
+
+html[data-look='mac'] .fs-search-input-module-input {
+    height: 30px;
+    min-height: 30px;
+}
+
+html[data-look='mac'] .fs-search-input-module-input,
+html[data-look='mac'] .fs-text-input-module-input,
+html[data-look='mac'] .fs-album-detail-content-module-search-text-input {
+    border-radius: var(--pane-radius);
+}
+
+/* Tabs and filters read as the toolbar's sections do: a quiet row, the current one filled. */
+html[data-look='mac'] .fs-tabs-module-list,
+html[data-look='mac'] .fs-radio-list-header-filters-module-filters {
+    gap: 2px;
+}
+
+html[data-look='mac'] .fs-tabs-module-tab,
+html[data-look='mac'] .fs-radio-list-header-filters-module-pill {
+    padding: 7px 11px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-tabs-module-tab:hover:not(:disabled),
+html[data-look='mac'] .fs-radio-list-header-filters-module-pill:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-tabs-module-tab[data-active],
+html[data-look='mac'] .fs-tabs-module-tab[data-active]:hover:not(:disabled),
+html[data-look='mac'] .fs-radio-list-header-filters-module-pill.fs-radio-list-header-filters-module-active {
+    color: var(--pane-text);
+    background: var(--pane-fill-active);
+}
+
+html[data-look='mac'] .fs-play-button-module-wide-text-button {
+    height: 34px;
+    padding: 0 18px;
+    font-size: 13px;
+    border-radius: var(--pane-radius);
+}
+
+/* One white button per page: Shuffle beside Play is the quieter of the two. */
+html[data-look='mac']
+    .fs-play-button-module-wide-text-button
+    ~ .fs-play-button-module-wide-text-button {
+    background: var(--pane-fill-hover);
+}
+
+html[data-look='mac']
+    .fs-play-button-module-wide-text-button
+    ~ .fs-play-button-module-wide-text-button:hover {
+    background: var(--pane-fill-active);
+}
+
+html[data-look='mac']
+    .fs-play-button-module-wide-text-button
+    ~ .fs-play-button-module-wide-text-button
+    * {
+    color: var(--pane-text);
+    fill: none;
+}
+
+html[data-look='mac'] .fs-tabs-module-list {
+    padding-left: 16px;
+}
+
+/* The colour on a page is the artwork's, so logos and badges on it are grey. */
+html[data-look='mac'] .fs-quality-badge-module-badge,
+html[data-look='mac'] .fs-album-detail-content-module-external-links-group svg,
+html[data-look='mac'] .fs-album-detail-content-module-external-links-group img {
+    filter: grayscale(1);
+}
+
+html[data-look='mac'] :has(> * > .fs-album-detail-content-module-external-links-group) {
+    align-items: flex-start;
+}
+
+/* Home */
+
+html[data-look='mac'] .fs-home-hero-strip-module-hero {
+    width: 100%;
+    background: transparent;
+    border-color: var(--pane-line);
+    border-radius: 12px;
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-eyebrow {
+    font-weight: 400;
+    color: var(--pane-text-quiet);
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-stack-cover {
+    border: 0;
+    transform: none;
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-stack:has(> :only-child) {
+    grid-template-columns: minmax(0, 13rem);
+    justify-content: end;
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-stack-cover:only-child {
+    grid-column: 1;
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-another-pick {
+    position: static;
+    padding: 0 12px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border: 0;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-home-hero-strip-module-another-pick:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill);
+}
+
+html[data-look='mac'] .fs-home-podcast-feed-module-art-wrap,
+html[data-look='mac'] .fs-home-continue-listening-module-art-wrap,
+html[data-look='mac'] .fs-home-sections-module-media-art {
+    background: var(--pane-fill);
+    border-radius: 6px;
+}
+
+/* Queue */
+
+html[data-look='mac'] .fs-sidebar-play-queue-module-lyrics-section,
+html[data-look='mac'] .fs-sidebar-play-queue-module-visualizer-section {
+    background: transparent;
+    border-top: 1px solid var(--pane-line);
+}
+
+html[data-look='mac'] .fs-play-queue-module-drop-zone {
+    top: 0;
+    background: transparent;
+    opacity: 1;
+}
+
+html[data-look='mac'] .fs-play-queue-list-controls-module-plain-toolbar {
+    height: 48px;
+    padding: 0 10px 0 16px;
+}
+
+html[data-look='mac'] .fs-play-queue-list-controls-module-title {
+    font-size: 14px;
+}
+
+html[data-look='mac'] .fs-play-queue-list-controls-module-plain-toolbar button {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--pane-text-quiet);
+    background: transparent;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-play-queue-list-controls-module-plain-toolbar svg {
+    width: 16px;
+    height: 16px;
+}
+
+html[data-look='mac'] .fs-sidebar-play-queue-module-play-queue-section {
+    padding: 0 8px;
+}
+
+html[data-look='mac'] .fs-play-queue-list-controls-module-plain-toolbar button:hover {
+    color: var(--pane-text);
+    background: var(--pane-fill);
+}
+
+/* Player */
+
+/* On and off would both be white, so on is a filled button. */
+html[data-look='mac'] .fs-player-button-module-active,
+html[data-look='mac'] .fs-right-controls-module-auto-dj[aria-pressed='true'] {
+    background: var(--pane-fill-active);
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac']
+    .fs-center-controls-module-buttons-container
+    > .fs-action-icon-module-root:first-child
+    svg {
+    width: 15px;
+    height: 15px;
+}
+
+html[data-look='mac'] .fs-right-controls-module-right-controls-container {
+    justify-content: center;
+}
+
+html[data-look='mac'] .fs-right-controls-module-controls-row {
+    gap: 4px;
+}
+
+html[data-look='mac']
+    .fs-right-controls-module-controls-row
+    > .fs-action-icon-module-root:not([data-variant='toolbar']) {
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    min-height: 36px;
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac']
+    .fs-right-controls-module-controls-row
+    > .fs-action-icon-module-root
+    svg {
+    width: 20px;
+    height: 20px;
+}
+
+html[data-look='mac'] .fs-right-controls-module-auto-dj {
+    height: 28px;
+    padding: 0 10px;
+    margin-right: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--pane-text-quiet) !important; /* set inline by AutoDJButton */
+    border-radius: var(--pane-radius);
+}
+
+html[data-look='mac'] .fs-right-controls-module-auto-dj * {
+    text-transform: capitalize;
+}
+
+html[data-look='mac'] .fs-right-controls-module-auto-dj:hover,
+html[data-look='mac'] .fs-right-controls-module-auto-dj[aria-pressed='true'] {
+    color: var(--pane-text) !important;
+}
+
+html[data-look='mac'] .fs-left-controls-module-image {
+    width: 52px;
+    height: 52px;
+}
+
+/* Small enough that a click on the cover opens the big player. */
+html[data-look='mac'] .fs-left-controls-module-toggle-button {
+    width: 18px;
+    min-width: 18px;
+    height: 18px;
+    min-height: 18px;
+}
+
+/* The title, and under it one line: who, then what it is from. */
+html[data-look='mac'] .fs-left-controls-module-metadata-stack {
+    display: grid;
+    grid-template-columns: fit-content(55%) minmax(0, 1fr);
+    gap: 3px 0;
+    align-content: center;
+}
+
+html[data-look='mac'] .fs-left-controls-module-metadata-stack > :first-child {
+    grid-column: 1 / -1;
+}
+
+html[data-look='mac'] .fs-left-controls-module-metadata-stack > :nth-child(n + 2) {
+    display: flex;
+    align-items: center;
+    height: 18px;
+}
+
+html[data-look='mac'] .fs-left-controls-module-metadata-stack > :nth-child(3)::before {
+    margin: 0 6px;
+    color: var(--pane-text-quiet);
+    content: '–';
+}
+
+html[data-look='mac']
+    .fs-center-controls-module-buttons-container
+    .fs-action-icon-module-root
+    svg {
+    width: 19px;
+    height: 19px;
+}
+
+/* The big player covers the page, so it needs a solid back of its own. */
+html[data-look='mac'] .fs-full-screen-player-module-container {
+    background-image: linear-gradient(var(--pane-ink), var(--pane-ink));
+}
+
+/* Its one button sits beside the traffic lights, like the toolbar it covers. */
+html[data-look='mac'] .fs-full-screen-player-module-controls-container {
+    top: 10px !important; /* both set inline */
+    left: 76px !important;
+}
+
+html[data-look='mac'] .fs-full-screen-player-module-controls-container button {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+}
+
+/* A podcast or station has no list to put beside the cover, so the cover takes the middle
+   and the visualizer runs underneath. */
+html[data-look='mac']
+    .fs-full-screen-player-module-responsive-container:has(
+        .fs-full-screen-player-queue-module-no-header
+    ):not(:has(.fs-full-screen-player-queue-module-chapter-row)) {
+    grid-template-rows: minmax(0, 1fr) 110px;
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 900px;
+    margin-top: 2rem;
+}
+
+/* Messages that pop up */
+
+/* They sit over text, so nothing may show through. */
+html[data-look='mac'] .fs-toast-module-root {
+    background-color: var(--theme-colors-surface);
+    backdrop-filter: none;
+}
+
+html[data-look='mac'] .fs-toast-module-title,
+html[data-look='mac'] .fs-toast-module-description {
+    font-size: 13px;
+    font-weight: 500;
+}
+
+html[data-look='mac'] .fs-toast-module-title {
+    font-weight: 650;
+}

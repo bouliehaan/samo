@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { generatePath, useNavigate } from 'react-router';
 
 import styles from './home-hero-strip.module.css';
@@ -18,6 +18,7 @@ import {
     WideShuffleButton,
 } from '/@/renderer/features/shared/components/play-button';
 import { usePlayButtonClick } from '/@/renderer/features/shared/hooks/use-play-button-click';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { AppRoute } from '/@/renderer/router/routes';
 import {
     getServerById,
@@ -68,6 +69,7 @@ export const HomeHeroStrip = () => {
         document.addEventListener('visibilitychange', onVisibility);
         return () => document.removeEventListener('visibilitychange', onVisibility);
     }, []);
+    const macLook = useMacLook();
     const heroesQuery = useQuery({
         enabled: Boolean(serverId),
         placeholderData: (previous, query) =>
@@ -98,22 +100,30 @@ export const HomeHeroStrip = () => {
             /* History is optional. */
         }
     }, [hero, accountKey]);
+    const anotherPick = (
+        <button
+            className={styles.anotherPick}
+            disabled={heroesQuery.isFetching}
+            onClick={(event) => {
+                event.stopPropagation();
+                setSession(crypto.randomUUID());
+            }}
+            onKeyDown={(event) => event.stopPropagation()}
+            type="button"
+        >
+            Another pick
+        </button>
+    );
+
     return hero ? (
         <section className={styles.section}>
-            <HeroCard hero={hero} />
-            <button
-                className={styles.anotherPick}
-                disabled={heroesQuery.isFetching}
-                onClick={() => setSession(crypto.randomUUID())}
-                type="button"
-            >
-                Another pick
-            </button>
+            <HeroCard anotherPick={macLook ? anotherPick : null} hero={hero} />
+            {macLook ? null : anotherPick}
         </section>
     ) : null;
 };
 
-const HeroCard = ({ hero }: { hero: HomeHero }) => {
+const HeroCard = ({ anotherPick, hero }: { anotherPick: ReactNode; hero: HomeHero }) => {
     const navigate = useNavigate();
     const player = usePlayer();
     const serverId = useCurrentServerId();
@@ -255,6 +265,7 @@ const HeroCard = ({ hero }: { hero: HomeHero }) => {
                     ) : (
                         <PlayTextButton {...playNow.handlers} {...playNow.props} />
                     )}
+                    {anotherPick}
                 </div>
             </div>
             {hero.sleeves.length > 0 && (

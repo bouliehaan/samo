@@ -15,6 +15,7 @@ import { eventEmitter } from '/@/renderer/events/event-emitter';
 import { useIsPlayerFetching, usePlayer } from '/@/renderer/features/player/context/player-context';
 import { searchLibraryItems } from '/@/renderer/features/shared/utils';
 import { useDragDrop } from '/@/renderer/hooks/use-drag-drop';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import {
     subscribeCurrentTrack,
     subscribePlayerQueue,
@@ -26,13 +27,16 @@ import {
 } from '/@/renderer/store';
 import { Flex } from '/@/shared/components/flex/flex';
 import { LoadingOverlay } from '/@/shared/components/loading-overlay/loading-overlay';
+import { Text } from '/@/shared/components/text/text';
 import { useDebouncedValue } from '/@/shared/hooks/use-debounced-value';
 import { useFocusWithin } from '/@/shared/hooks/use-focus-within';
 import { useHotkeys } from '/@/shared/hooks/use-hotkeys';
 import { useMergedRef } from '/@/shared/hooks/use-merged-ref';
 import { LibraryItem, QueueSong, Song } from '/@/shared/types/domain-types';
 import { DragTarget } from '/@/shared/types/drag-and-drop';
-import { ItemListKey, Play } from '/@/shared/types/types';
+import { ItemListKey, Play, TableColumn } from '/@/shared/types/types';
+
+const PLAIN_LIST_COLUMNS = [TableColumn.TITLE_COMBINED, TableColumn.DURATION];
 
 type QueueProps = {
     enableScrollShadow?: boolean;
@@ -129,6 +133,19 @@ export const PlayQueue = forwardRef<ItemListHandle, QueueProps>(
 
         const isEmpty = filteredData.length === 0;
 
+        // Beside the page and in the big player, the Mac shows the queue as a plain list:
+        // cover, title and time.
+        const isPlainList =
+            useMacLook() &&
+            (listKey === ItemListKey.SIDE_QUEUE || listKey === ItemListKey.FULL_SCREEN);
+        const columns = useMemo(
+            () =>
+                isPlainList
+                    ? table.columns.filter(({ id }) => PLAIN_LIST_COLUMNS.includes(id))
+                    : table.columns,
+            [isPlainList, table.columns],
+        );
+
         const { handleColumnReordered } = useItemListColumnReorder({
             itemListKey: listKey,
         });
@@ -167,14 +184,14 @@ export const PlayQueue = forwardRef<ItemListHandle, QueueProps>(
                 <LoadingOverlay pos="absolute" visible={isFetching} />
                 <ItemTableList
                     activeRowId={currentSongUniqueId}
-                    autoFitColumns={table.autoFitColumns}
+                    autoFitColumns={isPlainList || table.autoFitColumns}
                     CellComponent={ItemTableListColumn}
-                    columns={table.columns}
+                    columns={columns}
                     data={filteredData}
                     enableAlternateRowColors={table.enableAlternateRowColors}
                     enableDrag
                     enableExpansion={false}
-                    enableHeader={table.enableHeader}
+                    enableHeader={table.enableHeader && !isPlainList}
                     enableHorizontalBorders={table.enableHorizontalBorders}
                     enableRowHoverHighlight={table.enableRowHoverHighlight}
                     enableScrollShadow={enableScrollShadow}
@@ -191,6 +208,7 @@ export const PlayQueue = forwardRef<ItemListHandle, QueueProps>(
                     onColumnReordered={handleColumnReordered}
                     onColumnResized={handleColumnResized}
                     ref={mergedRef}
+                    rowHeight={isPlainList ? 56 : undefined}
                     size={tableSize ?? table?.size}
                 />
                 {isEmpty && <EmptyQueueDropZone />}
@@ -201,6 +219,7 @@ export const PlayQueue = forwardRef<ItemListHandle, QueueProps>(
 
 const EmptyQueueDropZone = () => {
     const playerContext = usePlayer();
+    const macLook = useMacLook();
 
     const { isDraggedOver, ref } = useDragDrop<HTMLDivElement>({
         drop: {
@@ -322,6 +341,8 @@ const EmptyQueueDropZone = () => {
             justify="center"
             ref={ref}
             w="100%"
-        />
+        >
+            {macLook && <Text isMuted>Nothing queued</Text>}
+        </Flex>
     );
 };

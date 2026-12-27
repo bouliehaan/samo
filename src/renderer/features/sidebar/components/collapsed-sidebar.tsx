@@ -14,6 +14,7 @@ import { ServerSelectorItems } from '/@/renderer/features/sidebar/components/ser
 import { getCollectionTo } from '/@/renderer/features/sidebar/components/sidebar-collection-list';
 import { SidebarIcon } from '/@/renderer/features/sidebar/components/sidebar-icon';
 import { AppMenu } from '/@/renderer/features/titlebar/components/app-menu';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { AppRoute } from '/@/renderer/router/routes';
 import {
     SidebarItemType,
@@ -37,6 +38,8 @@ export const CollapsedSidebar = () => {
     const navigate = useNavigate();
     const collections = useCollections();
     const { windowBarStyle } = useWindowSettings();
+    // The Mac toolbar already has back, forward and the menu.
+    const macLook = useMacLook();
     const sidebarCollapsedNavigation = useSidebarCollapsedNavigation();
     const sidebarItems = useSidebarItems();
     const currentServer = useCurrentServer();
@@ -88,7 +91,7 @@ export const CollapsedSidebar = () => {
             })}
         >
             <ScrollArea>
-                {sidebarCollapsedNavigation && (
+                {sidebarCollapsedNavigation && !macLook && (
                     <Group gap={0} grow>
                         <CollapsedSidebarButton aria-label="Go back" onClick={() => navigate(-1)}>
                             <Icon icon="arrowLeftS" size="2xl" />
@@ -98,30 +101,32 @@ export const CollapsedSidebar = () => {
                         </CollapsedSidebarButton>
                     </Group>
                 )}
-                <DropdownMenu position="right-start">
-                    <DropdownMenu.Target>
-                        <CollapsedSidebarItem
-                            activeIcon={null}
-                            component={Flex}
-                            icon={
-                                <img
-                                    alt="samo"
-                                    src={samoLogo}
-                                    style={{ height: 40, objectFit: 'contain', width: 40 }}
-                                />
-                            }
-                            label={t('common.menu', { postProcess: 'titleCase' })}
-                            style={{
-                                cursor: 'pointer',
-                                minHeight: '4.25rem',
-                                padding: 'var(--theme-spacing-lg) 0',
-                            }}
-                        />
-                    </DropdownMenu.Target>
-                    <DropdownMenu.Dropdown>
-                        <AppMenu />
-                    </DropdownMenu.Dropdown>
-                </DropdownMenu>
+                {!macLook && (
+                    <DropdownMenu position="right-start">
+                        <DropdownMenu.Target>
+                            <CollapsedSidebarItem
+                                activeIcon={null}
+                                component={Flex}
+                                icon={
+                                    <img
+                                        alt="samo"
+                                        src={samoLogo}
+                                        style={{ height: 40, objectFit: 'contain', width: 40 }}
+                                    />
+                                }
+                                label={t('common.menu', { postProcess: 'titleCase' })}
+                                style={{
+                                    cursor: 'pointer',
+                                    minHeight: '4.25rem',
+                                    padding: 'var(--theme-spacing-lg) 0',
+                                }}
+                            />
+                        </DropdownMenu.Target>
+                        <DropdownMenu.Dropdown>
+                            <AppMenu />
+                        </DropdownMenu.Dropdown>
+                    </DropdownMenu>
+                )}
                 {sidebarItemsWithRoute.map((item) =>
                     item.id === 'Collections' ? (
                         collections && collections.length > 0 ? (

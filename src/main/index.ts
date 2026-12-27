@@ -39,6 +39,7 @@ import {
     isMacOS,
     isWindows,
 } from './utils';
+import { blurBehindWindow } from './window-blur';
 import './features';
 
 import { BindingActions, HotkeyBindings } from '/@/shared/types/hotkeys';
@@ -338,8 +339,17 @@ async function createWindow(first = true): Promise<void> {
         ...(isMacOS() && {
             frame: true,
             titleBarStyle: 'hiddenInset',
-            trafficLightPosition: { x: 14, y: 8 },
+            trafficLightPosition: { x: 19, y: 19 },
         }),
+        // See-through: the desktop shows, blurred, wherever the page leaves its
+        // background clear (styles/mac-look.css). 'active' keeps it that way while
+        // another app is in front.
+        ...(isMacOS() &&
+            !nativeFrame && {
+                backgroundColor: '#00000000',
+                vibrancy: 'hud', // only seen where blurBehindWindow cannot run
+                visualEffectState: 'active',
+            }),
         height: 900,
         icon: isWindows() ? getAssetPath('icons/icon.ico') : getAssetPath('icons/icon.png'),
         minHeight: 120,
@@ -360,6 +370,10 @@ async function createWindow(first = true): Promise<void> {
         ...(nativeFrame && isMacOS() && nativeFrameConfig.macOS),
         ...(nativeFrame && isWindows() && nativeFrameConfig.windows),
     });
+
+    if (isMacOS() && !nativeFrame) {
+        blurBehindWindow(mainWindow);
+    }
 
     // From https://github.com/electron/electron/issues/526#issuecomment-1663959513
     const bounds = store.get('bounds') as Rectangle | undefined;

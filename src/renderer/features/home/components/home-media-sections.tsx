@@ -20,6 +20,7 @@ import { longFormQueries } from '/@/renderer/features/long-form/api/long-form-qu
 import { LongFormCoverImage } from '/@/renderer/features/player/components/long-form-cover-image';
 import { usePlayer } from '/@/renderer/features/player/context/player-context';
 import { PlayButton } from '/@/renderer/features/shared/components/play-button';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { AppRoute } from '/@/renderer/router/routes';
 import {
     getServerById,
@@ -341,6 +342,7 @@ const PlaylistCard = ({
     onToggleFavorite: () => void;
     playlist: Playlist;
 }) => {
+    const macLook = useMacLook();
     const openContextMenu = (event: React.MouseEvent) => {
         event.preventDefault();
         event.stopPropagation();
@@ -373,10 +375,12 @@ const PlaylistCard = ({
                 />
             }
             badge={
-                <>
-                    <Icon icon="playlist" size="0.78rem" />
-                    Playlist
-                </>
+                macLook ? null : (
+                    <>
+                        <Icon icon="playlist" size="0.78rem" />
+                        Playlist
+                    </>
+                )
             }
             controls={
                 <>

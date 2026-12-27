@@ -16,6 +16,7 @@ import { usePlayer } from '/@/renderer/features/player/context/player-context';
 import { SamoRadioRemotePopover } from '/@/renderer/features/samo-radio/components/samo-radio-remote-popover';
 import { useCreateFavorite } from '/@/renderer/features/shared/mutations/create-favorite-mutation';
 import { useDeleteFavorite } from '/@/renderer/features/shared/mutations/delete-favorite-mutation';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import {
     useAppStoreActions,
     useAutoDJSettings,
@@ -66,6 +67,7 @@ const calculateVolumeDown = (volume: number, volumeWheelStep: number) => {
 };
 
 export const RightControls = () => {
+    const macLook = useMacLook();
     const currentSong = usePlayerSong();
     const { currentSong: currentSongData } = usePlayerData();
     const badgeSong = currentSong ?? currentSongData;
@@ -88,9 +90,11 @@ export const RightControls = () => {
             px="1rem"
             py="0.5rem"
         >
-            <Group h="calc(100% / 3)" justify="flex-end">
-                <AutoDJButton />
-            </Group>
+            {!macLook && (
+                <Group h="calc(100% / 3)" justify="flex-end">
+                    <AutoDJButton />
+                </Group>
+            )}
             <Group
                 align="center"
                 className={styles.controlsRow}
@@ -98,6 +102,7 @@ export const RightControls = () => {
                 justify="flex-end"
                 wrap="nowrap"
             >
+                {macLook && <AutoDJButton />}
                 {(source === 'music' || source == null) && (
                     <QualityBadge player profile={formatProfile} />
                 )}
@@ -114,7 +119,7 @@ export const RightControls = () => {
                 <QueueButton />
                 <VolumeButton />
             </Group>
-            <Group h="calc(100% / 3)" />
+            {!macLook && <Group h="calc(100% / 3)" />}
         </Flex>
     );
 };
@@ -135,6 +140,8 @@ const AutoDJButton = () => {
 
     return (
         <Button
+            aria-pressed={settings.enabled}
+            className={styles.autoDj}
             onClick={(e) => {
                 e.stopPropagation();
                 toggleAutoDJ();

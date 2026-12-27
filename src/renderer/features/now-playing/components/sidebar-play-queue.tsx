@@ -10,15 +10,18 @@ import { PlayQueue } from '/@/renderer/features/now-playing/components/play-queu
 import { PlayQueueListControls } from '/@/renderer/features/now-playing/components/play-queue-list-controls';
 import { useIsVisualizerAvailable } from '/@/renderer/features/player/hooks/use-is-visualizer-available';
 import { VisualizerSurface } from '/@/renderer/features/visualizer/components/visualizer-surface';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import {
     useCombinedLyricsAndVisualizer,
     useFullScreenPlayerStore,
+    usePlayerSong,
     useSettingsStoreActions,
     useShowLyricsInSidebar,
     useShowVisualizerInSidebar,
     useSidebarPanelOrder,
     useWindowSettings,
 } from '/@/renderer/store';
+import { usePlaybackSource } from '/@/renderer/store/playback-owner.store';
 import { ActionIcon, ActionIconGroup } from '/@/shared/components/action-icon/action-icon';
 import { Flex } from '/@/shared/components/flex/flex';
 import { Stack } from '/@/shared/components/stack/stack';
@@ -33,6 +36,15 @@ const QUEUE_VIZ_OFFSET = 25;
 const LYRICS_MIN_HEIGHT = 190;
 const QUEUE_MIN_HEIGHT = 120;
 const VISUALIZER_MIN_HEIGHT = 90;
+
+function calcMacSidebarHeights(
+    totalHeight: number,
+    panels: SidebarPanelType[],
+): Record<SidebarPanelType, number> {
+    const visualizer = panels.includes('visualizer') ? Math.min(120, totalHeight * 0.18) : 0;
+    const lyrics = panels.includes('lyrics') ? Math.min(240, totalHeight * 0.34) : 0;
+    return { lyrics, queue: totalHeight - lyrics - visualizer, visualizer };
+}
 
 function calcSidebarHeights(
     totalHeight: number,
@@ -109,8 +121,18 @@ export const SidebarPlayQueue = () => {
     const isVisualizerAvailable = useIsVisualizerAvailable();
     const sidebarPanelOrder = useSidebarPanelOrder();
     const { windowBarStyle } = useWindowSettings();
-    const showVisualizer = showVisualizerInSidebar && isVisualizerAvailable;
-    const showPanel = showLyricsInSidebar || showVisualizer;
+    const macLook = useMacLook();
+    const source = usePlaybackSource();
+    const hasSong = Boolean(usePlayerSong());
+    // Lyrics and the visualizer sit empty through a podcast or before anything plays, so
+    // on the Mac the queue gets their room then.
+    const isMusic =
+        !macLook ||
+        source === 'radio' ||
+        (hasSong && source !== 'podcast' && source !== 'audiobook');
+    const showLyrics = showLyricsInSidebar && isMusic;
+    const showVisualizer = showVisualizerInSidebar && isVisualizerAvailable && isMusic;
+    const showPanel = showLyrics || showVisualizer;
 
     const shouldAddTopMargin = isElectron() && windowBarStyle === Platform.WEB;
 
@@ -137,7 +159,7 @@ export const SidebarPlayQueue = () => {
             // When combined, use the order from settings but filter to only show queue and lyrics (combined)
             const visiblePanels = sidebarPanelOrder.filter((panel) => {
                 if (panel === 'queue') return true;
-                if (panel === 'lyrics') return showLyricsInSidebar || showVisualizer;
+                if (panel === 'lyrics') return showLyrics || showVisualizer;
                 return false;
             });
             return visiblePanels;
@@ -145,13 +167,13 @@ export const SidebarPlayQueue = () => {
 
         const visiblePanels = sidebarPanelOrder.filter((panel) => {
             if (panel === 'queue') return true;
-            if (panel === 'lyrics') return showLyricsInSidebar;
+            if (panel === 'lyrics') return showLyrics;
             if (panel === 'visualizer') return showVisualizer;
             return false;
         });
 
         return visiblePanels;
-    }, [combinedLyricsAndVisualizer, showLyricsInSidebar, showVisualizer, sidebarPanelOrder]);
+    }, [combinedLyricsAndVisualizer, showLyrics, showVisualizer, sidebarPanelOrder]);
 
     const [panelContainer, setPanelContainer] = useState<HTMLDivElement | null>(null);
     const [containerHeight, setContainerHeight] = useState(800);
@@ -166,8 +188,12 @@ export const SidebarPlayQueue = () => {
     }, [panelContainer]);
 
     const paneHeights = useMemo(
-        () => calcSidebarHeights(containerHeight, orderedPanels as SidebarPanelType[]),
-        [containerHeight, orderedPanels],
+        () =>
+            (macLook ? calcMacSidebarHeights : calcSidebarHeights)(
+                containerHeight,
+                orderedPanels as SidebarPanelType[],
+            ),
+        [containerHeight, macLook, orderedPanels],
     );
 
     const renderPanel = (panelType: SidebarPanelType) => {

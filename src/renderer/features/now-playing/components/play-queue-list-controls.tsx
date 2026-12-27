@@ -11,10 +11,13 @@ import {
     SONG_DISPLAY_TYPES,
 } from '/@/renderer/features/shared/components/list-config-menu';
 import { SearchInput } from '/@/renderer/features/shared/components/search-input';
+import { useMacLook } from '/@/renderer/hooks/use-mac-look';
 import { usePlayerStoreBase } from '/@/renderer/store';
 import { ActionIcon } from '/@/shared/components/action-icon/action-icon';
 import { Box } from '/@/shared/components/box/box';
+import { Button } from '/@/shared/components/button/button';
 import { Group } from '/@/shared/components/group/group';
+import { Text } from '/@/shared/components/text/text';
 import { ItemListKey, ListDisplayType } from '/@/shared/types/types';
 
 interface PlayQueueListOptionsProps {
@@ -30,6 +33,24 @@ export const PlayQueueListControls = ({
     tableRef,
     type,
 }: PlayQueueListOptionsProps) => {
+    const macLook = useMacLook();
+
+    if (macLook && type === ItemListKey.SIDE_QUEUE) {
+        return (
+            <Group className={styles.plainToolbar} gap={2} w="100%" wrap="nowrap">
+                <Text className={styles.title} fw={600}>
+                    Queue
+                </Text>
+                <SearchInput
+                    enableHotkey={false}
+                    onChange={(e) => handleSearch(e.target.value)}
+                    value={searchTerm}
+                />
+                <QueuePlaybackIcons plain tableRef={tableRef} />
+            </Group>
+        );
+    }
+
     return (
         <Group
             align="center"
@@ -72,9 +93,16 @@ export const PlayQueueListControls = ({
     );
 };
 
-const QueuePlaybackIcons = ({ tableRef }: { tableRef: RefObject<ItemListHandle | null> }) => {
+const QueuePlaybackIcons = ({
+    plain = false,
+    tableRef,
+}: {
+    plain?: boolean;
+    tableRef: RefObject<ItemListHandle | null>;
+}) => {
     const { t } = useTranslation();
     const player = usePlayer();
+    const variant = plain ? 'subtle' : 'toolbar';
 
     const handleClearQueue = () => {
         player.clearQueue();
@@ -98,22 +126,34 @@ const QueuePlaybackIcons = ({ tableRef }: { tableRef: RefObject<ItemListHandle |
                 iconProps={{ size: 'lg' }}
                 onClick={handleShuffleQueue}
                 tooltip={{ label: t('player.shuffle', { postProcess: 'sentenceCase' }) }}
-                variant="toolbar"
+                variant={variant}
             />
-            <ActionIcon
-                icon="x"
-                iconProps={{ size: 'lg' }}
-                onClick={handleClearQueue}
-                tooltip={{ label: t('action.clearQueue', { postProcess: 'sentenceCase' }) }}
-                variant="toolbar"
-            />
+            {!plain && (
+                <ActionIcon
+                    icon="x"
+                    iconProps={{ size: 'lg' }}
+                    onClick={handleClearQueue}
+                    tooltip={{ label: t('action.clearQueue', { postProcess: 'sentenceCase' }) }}
+                    variant={variant}
+                />
+            )}
             <ActionIcon
                 icon="goToItem"
                 iconProps={{ size: 'lg' }}
                 onClick={handleJumpToCurrent}
                 tooltip={{ label: t('action.goToCurrent', { postProcess: 'sentenceCase' }) }}
-                variant="toolbar"
+                variant={variant}
             />
+            {plain && (
+                <Button
+                    className={styles.clear}
+                    onClick={handleClearQueue}
+                    size="compact-sm"
+                    variant="subtle"
+                >
+                    {t('common.clear', { postProcess: 'sentenceCase' })}
+                </Button>
+            )}
         </>
     );
 };

@@ -23,6 +23,8 @@ Layout — one directory per packaged architecture, named to match electron-buil
 - `process.resourcesPath/bin/mpv`
 - `process.resourcesPath/bin/lib`
 
+Beside them, `window-blur.node` blurs the desktop behind the window; its source and build command are in `src/main/native/window-blur.m`.
+
 Neither tree is a fallback for the other. The previous layout put arm64 at the darwin root and nested x64 beneath it as an "Intel backup", and shipped both into both DMGs — so every Apple Silicon build carried a 112 MB Intel mpv it could never execute. If you add an architecture, add a sibling directory named exactly as electron-builder spells that arch.
 
 Do not blindly copy `/opt/homebrew/bin/mpv` into this directory. Homebrew MPV builds are commonly dynamically linked against `/opt/homebrew` or `/usr/local` libraries that will not exist on a user's machine. Use a portable/self-contained MPV build, then verify it with:
