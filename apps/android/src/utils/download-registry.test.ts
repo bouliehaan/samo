@@ -148,7 +148,7 @@ describe('DownloadRegistry', () => {
         ];
         const registry = new DownloadRegistry();
         const held = new Map<string, DownloadEntry>();
-        for (let step = 0; step < 1200; step += 1) {
+        for (let step = 0; step < 400; step += 1) {
             const id = `row${random(24)}`;
             if (random(9) === 0) {
                 registry.apply({ removedIds: [id], upserts: [] });

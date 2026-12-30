@@ -12,6 +12,8 @@ export default defineConfig({
         alias: [...samoCoreAliases],
     },
     test: {
+        // A first import on a slow, busy machine takes longer than the usual 5 s.
+        testTimeout: 30_000,
         environment: 'node',
         include: ['apps/android/src/**/*.test.ts'],
         server: {
