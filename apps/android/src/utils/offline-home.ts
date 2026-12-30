@@ -6,7 +6,7 @@ import {
 } from '@samo/core/mobile';
 import { type ServerAuthenticationResult } from '@samo/core/server';
 
-import { type DownloadedCollectionSummary } from './downloaded-collections';
+import { type DownloadedCollectionSummary } from './download-registry';
 import { getSourceFromSourceId } from './content-source';
 
 const ITEM_TYPE_FOR_COLLECTION: Record<string, MobileHomeItemType> = {

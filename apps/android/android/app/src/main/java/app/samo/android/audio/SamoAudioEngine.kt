@@ -51,6 +51,7 @@ import com.google.android.gms.cast.framework.CastStateListener
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -399,6 +400,7 @@ internal class SamoAudioEngine(
   fun removeListeners(count: Int) = Unit
 
   fun play(source: ReadableMap, promise: Promise) {
+    val carried = readCarriedQueue(source)
     mainHandler.post {
       val commandId = ++playCommandSequence
       // A play() from JS defines a NEW playback context. When its payload
@@ -410,7 +412,7 @@ internal class SamoAudioEngine(
       // hear an old song while the UI shows the episode). Mirror-internal
       // plays (playQueueItemAt) call playLocally directly, not this entry
       // point, so native queue advance is unaffected.
-      if (!source.hasKey("queueItems") || source.isNull("queueItems")) {
+      if (carried == null) {
         nativePlaybackQueue = null
       }
       if (castManager.getActiveRemoteMediaClient() != null) {
@@ -426,7 +428,7 @@ internal class SamoAudioEngine(
       // and may need neither: asking the server first made a downloaded song
       // wait for a server that was out of reach.
       if (SamoTrackKey.of(source) != null) {
-        playLocally(source, promise)
+        playLocally(source, promise, carried)
         freshenCurrentArtwork()
         return@post
       }
@@ -466,25 +468,55 @@ internal class SamoAudioEngine(
               }
               is SamoNativeStreamUrl.RefreshResult.NotApplicable -> result.item
             }
-            playLocally(SamoBridgeMapCopier.toWritableMap(itemToPlay), promise)
+            playLocally(SamoBridgeMapCopier.toWritableMap(itemToPlay), promise, carried)
           }
         }
         return@post
       }
 
-      playLocally(source, promise)
+      playLocally(source, promise, carried)
     }
   }
+
+  /** The queue a play() came with. [queue] is null for "there is no Up Next". */
+  private class CarriedQueue(val queue: SamoNativePlaybackQueue?)
+
+  /** Null when [source] says nothing about the queue at all. */
+  private fun readCarriedQueue(source: ReadableMap): CarriedQueue? =
+    if (source.hasKey("queueItems") && !source.isNull("queueItems")) {
+      CarriedQueue(readQueue(source))
+    } else {
+      null
+    }
+
+  /**
+   * Copied off the bridge and turned into player entries on the thread the call
+   * came in on. A queue is as long as its playlist, and done on the main thread
+   * a few thousand songs held up every touch and frame until they were through.
+   * Calls arrive on one thread and are posted in order, so none overtakes this.
+   */
+  private fun readQueue(source: ReadableMap): SamoNativePlaybackQueue? =
+    source.syncNativePlaybackQueue(null)?.also { queue ->
+      val prepared = IdentityHashMap<HashMap<String, Any?>, MediaItem>(queue.items.size)
+      for (item in queue.items) prepared[item] = buildMusicMediaItem(item)
+      queue.prepared = prepared
+    }
+
+  private fun mediaItemsOf(
+    queue: SamoNativePlaybackQueue?,
+    items: List<HashMap<String, Any?>>,
+  ): List<MediaItem> = items.map { queue?.prepared?.get(it) ?: buildMusicMediaItem(it) }
 
   /**
    * Mirrors the JS Up Next queue into the service process so background auto-
    * advance sees items appended (or reordered) without waiting for the next play().
    */
   fun setPlaybackQueue(queue: ReadableMap, promise: Promise) {
+    val updated = readQueue(queue)
     mainHandler.post {
-      val updated = queue.syncNativePlaybackQueue(null)
       nativePlaybackQueue = updated
       reconcileExoPlaylistToQueue(updated)
+      updated?.prepared = null
       promise.resolve(Arguments.createMap())
     }
   }
@@ -514,10 +546,10 @@ internal class SamoAudioEngine(
         // Replace the "up next" tail first so items at/below the current index
         // are untouched while we do it; the currently-playing item is never
         // replaced.
-        val afterItems = plan.after.map { buildMusicMediaItem(it) }
+        val afterItems = mediaItemsOf(newQueue, plan.after)
         player.replaceMediaItems(playerIndex + 1, player.mediaItemCount, afterItems)
         // Then reconcile the "history" head before the current item.
-        val beforeItems = plan.before.map { buildMusicMediaItem(it) }
+        val beforeItems = mediaItemsOf(newQueue, plan.before)
         if (playerIndex > 0) {
           player.replaceMediaItems(0, playerIndex, beforeItems)
         } else if (beforeItems.isNotEmpty()) {
@@ -594,7 +626,11 @@ internal class SamoAudioEngine(
       .build()
   }
 
-  private fun playLocally(source: ReadableMap, promise: Promise) {
+  private fun playLocally(
+    source: ReadableMap,
+    promise: Promise,
+    carried: CarriedQueue? = null,
+  ) {
     // A play() that CARRIES the queueItems key is authoritative for the
     // mirror — including an empty list, which is JS explicitly saying "this
     // play has no Up Next" (single item, radio). The old `?.let` treated
@@ -603,8 +639,8 @@ internal class SamoAudioEngine(
     // auto-advance into yesterday's playlist. Only the engine's own internal
     // plays (mirror-queue advance via playQueueItemAt) omit the key, and
     // those are exactly the calls that must preserve the live mirror.
-    if (source.hasKey("queueItems") && !source.isNull("queueItems")) {
-      nativePlaybackQueue = source.syncNativePlaybackQueue(null)
+    if (carried != null) {
+      nativePlaybackQueue = carried.queue
     }
 
     val url = source.getOptionalString("url")
@@ -745,7 +781,7 @@ internal class SamoAudioEngine(
       lastKnownPlaybackMediaId = mediaId
       resolvedPlayer.repeatMode = effectiveRepeatMode(sourceLabel, trackPlaylist != null)
       if (trackPlaylist != null) {
-        val mediaItems = trackPlaylist.items.map { buildMusicMediaItem(it) }
+        val mediaItems = mediaItemsOf(trackPlaylist, trackPlaylist.items)
         resolvedPlayer.setMediaItems(mediaItems, trackPlaylist.index, startPositionMs)
         Log.i(
           "SamoAudio",
@@ -758,6 +794,7 @@ internal class SamoAudioEngine(
         // The default position, not 0: the live edge of a live stream.
         resolvedPlayer.setMediaItem(mediaItem)
       }
+      nativePlaybackQueue?.prepared = null
       resolvedPlayer.prepare()
       resolvedPlayer.playWhenReady = true
       playerLoadInFlight = false

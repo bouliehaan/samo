@@ -10,7 +10,10 @@ vi.mock('../services/persisted-server', async () => ({
     getPersistedServerAuthKey: (await import('@samo/core/server')).getServerConnectionKey,
 }));
 
-import { attachNativeStreamCredentials } from './native-stream-auth';
+import {
+    attachNativeStreamCredentials,
+    attachNativeStreamCredentialsToQueue,
+} from './native-stream-auth';
 
 const connection = testServerAuthentication({ credential: 'current-token' });
 const sourceId = getServerConnectionKey(connection);
@@ -43,5 +46,36 @@ describe('attachNativeStreamCredentials', () => {
         const current = track({ serverBearerToken: 'current-token' });
 
         expect(attachNativeStreamCredentials(current, connection)).toBe(current);
+    });
+});
+
+describe('attachNativeStreamCredentialsToQueue', () => {
+    const song = (n: number, over: Partial<MobilePlayableAudio> = {}): MobilePlayableAudio =>
+        track({ id: `${sourceId}:music:track-${n}`, ...over });
+
+    it('does for every item what is done for one', async () => {
+        const items = [
+            song(1),
+            song(2, { url: 'https://elsewhere.example.com/a.mp3' }),
+            song(3, { url: 'file:///data/a.audio' }),
+            song(4, { contentSourceId: 'samo:someone-else' }),
+            song(5, { url: 'not an address' }),
+        ];
+        const done = await attachNativeStreamCredentialsToQueue(
+            { items },
+            connection,
+            (item) => item,
+        );
+        expect(done).toEqual(items.map((item) => attachNativeStreamCredentials(item, connection)));
+        expect(done[1]).toBe(items[1]);
+    });
+
+    it('stamps the playlist on its songs and finishes each', async () => {
+        const [first] = await attachNativeStreamCredentialsToQueue(
+            { items: [song(1)], samoPlaylistId: 'list' },
+            connection,
+            (item) => ({ ...item, url: 'file:///x' }),
+        );
+        expect(first).toMatchObject({ samoPlaylistId: 'list', url: 'file:///x' });
     });
 });

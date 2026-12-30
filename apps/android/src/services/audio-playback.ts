@@ -172,6 +172,28 @@ export const isAndroidNativePlaybackAvailable = () => Boolean(samoAudio);
 // import sites.
 export { shouldMirrorPlaybackQueueToNative };
 
+export interface NativeQueuePayload {
+    queueIndex: number;
+    queueItems: MobilePlayableAudio[];
+}
+
+/** The queue as the native player takes it. In slices: it is as long as the
+ *  playlist, and the tap that asked for it is not the last one. */
+export const prepareNativeQueue = async (
+    queue: { index: number; items: MobilePlayableAudio[]; samoPlaylistId?: string },
+    serverConnection: ServerAuthenticationResult | null,
+): Promise<NativeQueuePayload> => ({
+    queueIndex: queue.index,
+    queueItems: await attachNativeStreamCredentialsToQueue(
+        queue,
+        serverConnection,
+        resolveOfflinePlayable,
+    ),
+});
+
+/** The last thing the native queue was told, or is about to be. */
+let queueCommand = 0;
+
 /** Keep the native service queue in sync with JS Up Next mutations. */
 export const syncAndroidNativePlaybackQueue = (
     queue:
@@ -188,17 +210,19 @@ export const syncAndroidNativePlaybackQueue = (
         return;
     }
 
+    const command = (queueCommand += 1);
     if (!queue || !shouldMirrorPlaybackQueueToNative(queue)) {
         void samoAudio.setPlaybackQueue({ queueIndex: 0, queueItems: [] });
         return;
     }
 
-    const credentialedQueue = attachNativeStreamCredentialsToQueue(queue, serverConnection);
-    const offlineItems = credentialedQueue.items.map(resolveOfflinePlayable);
-    void samoAudio.setPlaybackQueue({
-        queueIndex: credentialedQueue.index,
-        queueItems: offlineItems,
-        source: offlineItems[credentialedQueue.index]?.source,
+    void prepareNativeQueue(queue, serverConnection).then((payload) => {
+        // A later edit, or a new play with its own queue, has been and gone.
+        if (command !== queueCommand) return;
+        void samoAudio.setPlaybackQueue({
+            ...payload,
+            source: payload.queueItems[payload.queueIndex]?.source,
+        });
     });
 };
 
@@ -249,11 +273,7 @@ export const playAndroidAudio = async (
     source: MobilePlayableAudio,
     sessionId: string,
     castSource: MobilePlayableAudio = source,
-    queue?: {
-        index: number;
-        items: MobilePlayableAudio[];
-        samoPlaylistId?: string;
-    },
+    queue?: NativeQueuePayload,
     serverConnection: ServerAuthenticationResult | null = null,
 ) => {
     if (!samoAudio) {
@@ -306,19 +326,9 @@ export const playAndroidAudio = async (
     // native advance) — so a fresh single-item or radio play that merely
     // omitted it left YESTERDAY'S queue armed, and the end of that item
     // auto-advanced into a stale playlist.
-    const queuePayload =
-        queue && shouldMirrorPlaybackQueueToNative(queue) && source.source !== 'radio'
-            ? (() => {
-                  const credentialed = attachNativeStreamCredentialsToQueue(
-                      queue,
-                      serverConnection,
-                  );
-                  return {
-                      queueIndex: credentialed.index,
-                      queueItems: credentialed.items.map(resolveOfflinePlayable),
-                  };
-              })()
-            : { queueIndex: 0, queueItems: [] };
+    const queuePayload: NativeQueuePayload =
+        queue && source.source !== 'radio' ? queue : { queueIndex: 0, queueItems: [] };
+    queueCommand += 1;
 
     return samoAudio.play({
         ...bridgedSource,

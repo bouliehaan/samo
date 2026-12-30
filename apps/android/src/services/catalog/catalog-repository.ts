@@ -1,7 +1,7 @@
 import { type MobileHomeItem, type MobileHomeItemType } from '@samo/core/mobile';
 
 import { safeParseJson } from '../../utils/json';
-import { traceSync } from '../jank-trace';
+import { mapInSlices } from '../../utils/time-slice';
 import {
     nativeGetDetail,
     nativeGetItemById,
@@ -60,11 +60,7 @@ export const getItemsByType = async (
         offset: query.offset ?? 0,
         sort: query.sort,
     });
-    return traceSync(`catalog.parseRows:${type}:${rows.length}`, () =>
-        rows
-            .map((row) => parsePayload<MobileHomeItem>(row))
-            .filter((item): item is MobileHomeItem => item !== null),
-    );
+    return mapInSlices(rows, (row) => parsePayload<MobileHomeItem>(row));
 };
 
 export const getItemById = async (
@@ -87,9 +83,7 @@ export const getTracks = async (
     limit?: number,
 ): Promise<unknown[]> => {
     const rows = await nativeGetTracks(sourceId, containerType, containerId, limit);
-    return rows
-        .map((row) => parsePayload<object>(row))
-        .filter((payload): payload is object => payload !== null);
+    return mapInSlices(rows, (row) => parsePayload<object>(row));
 };
 
 /**

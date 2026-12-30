@@ -1,5 +1,6 @@
 package app.samo.android.audio
 
+import androidx.media3.common.MediaItem
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableArray
@@ -92,6 +93,10 @@ internal class SamoNativePlaybackQueue(
   val items: MutableList<HashMap<String, Any?>>,
   var index: Int,
 ) {
+  /** Player entries made for [items] before the main thread is troubled with
+   *  them, by the item itself. Dropped once the player has them. */
+  var prepared: Map<HashMap<String, Any?>, MediaItem>? = null
+
   fun hasNext(): Boolean = index + 1 < items.size
 
   fun hasPrevious(): Boolean = index > 0

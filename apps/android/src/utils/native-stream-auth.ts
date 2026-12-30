@@ -10,18 +10,13 @@ import {
     type ServerAuthenticationResult,
 } from '@samo/core/server';
 
-import { getContentSourceFromPlaybackItem } from './content-source';
+import { getContentSourceFromPlaybackItem, getPlaybackItemSourceId } from './content-source';
+import { mapInSlices } from './time-slice';
 
-const isSamoApiStreamUrl = (url: string | undefined): boolean => {
-    if (!url) {
-        return false;
-    }
-    try {
-        return new URL(url).pathname.includes('/api/v1/');
-    } catch {
-        return false;
-    }
-};
+// Asked up to three times for every song of a queue, so it does not take the
+// address apart to answer.
+const isSamoApiStreamUrl = (url: string | undefined): boolean =>
+    url !== undefined && /^[a-z][a-z\d+.-]*:\/\/[^/?#]*[^?#]*\/api\/v1\//i.test(url);
 
 type SamoProgressKind = NonNullable<MobilePlayableAudio['samoProgressKind']>;
 
@@ -43,6 +38,25 @@ const deriveSamoProgressTarget = (
     return null;
 };
 
+type AuthFinder = (item: MobilePlayableAudio) => ServerAuthenticationResult | undefined;
+
+/** Whose item this is. Worked out once per server, not per item: a queue holds
+ *  thousands of songs and nearly always one server. */
+const createAuthFinder = (serverConnection: ServerAuthenticationResult | null): AuthFinder => {
+    const found = new Map<string | undefined, ServerAuthenticationResult | undefined>();
+    return (item) => {
+        const sourceId = getPlaybackItemSourceId(item);
+        if (!found.has(sourceId)) {
+            const source = getContentSourceFromPlaybackItem(item, serverConnection);
+            found.set(
+                sourceId,
+                source ? findServerAuthenticationForSource(serverConnection, source) : undefined,
+            );
+        }
+        return found.get(sourceId);
+    };
+};
+
 /**
  * Attach server credentials + native progress sync target for every queue
  * item. The native side uses [serverUrl] + [serverBearerToken] to mint fresh
@@ -53,6 +67,7 @@ const deriveSamoProgressTarget = (
 export const attachNativeStreamCredentials = (
     item: MobilePlayableAudio,
     serverConnection: ServerAuthenticationResult | null,
+    findAuth: AuthFinder = createAuthFinder(serverConnection),
 ): MobilePlayableAudio => {
     // serverStreamUrl marks a server-backed item whose playable `url` is
     // external (direct podcast enclosure). It MUST still get credentials —
@@ -69,10 +84,7 @@ export const attachNativeStreamCredentials = (
         return item;
     }
 
-    const contentSource = getContentSourceFromPlaybackItem(item, serverConnection);
-    const auth = contentSource
-        ? findServerAuthenticationForSource(serverConnection, contentSource)
-        : undefined;
+    const auth = findAuth(item);
     if (!auth) {
         return item;
     }
@@ -105,27 +117,27 @@ export const attachNativeStreamCredentials = (
     };
 };
 
+/** Every item of a queue made ready for the native player, `finish` last. */
 export const attachNativeStreamCredentialsToQueue = (
     queue: {
-        index: number;
         items: MobilePlayableAudio[];
         samoPlaylistId?: string;
     },
     serverConnection: ServerAuthenticationResult | null,
-): { index: number; items: MobilePlayableAudio[] } => ({
-    index: queue.index,
-    items: queue.items.map((item) => {
-        const credentialed = attachNativeStreamCredentials(item, serverConnection);
+    finish: (item: MobilePlayableAudio) => MobilePlayableAudio,
+): Promise<MobilePlayableAudio[]> => {
+    const findAuth = createAuthFinder(serverConnection);
+    return mapInSlices(queue.items, (item) => {
+        const credentialed = attachNativeStreamCredentials(item, serverConnection, findAuth);
         // Per-item samoPlaylistId stamp so the native progress writer knows
         // when to fire the per-playlist scrobble alongside the per-track one,
         // without having to query the queue payload separately.
-        if (
+        return finish(
             queue.samoPlaylistId &&
-            credentialed.samoProgressKind === 'music-track' &&
-            credentialed.samoPlaylistId !== queue.samoPlaylistId
-        ) {
-            return { ...credentialed, samoPlaylistId: queue.samoPlaylistId };
-        }
-        return credentialed;
-    }),
-});
+                credentialed.samoProgressKind === 'music-track' &&
+                credentialed.samoPlaylistId !== queue.samoPlaylistId
+                ? { ...credentialed, samoPlaylistId: queue.samoPlaylistId }
+                : credentialed,
+        );
+    });
+};

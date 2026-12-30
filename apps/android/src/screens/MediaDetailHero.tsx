@@ -32,8 +32,8 @@ import {
 import { SkeletonBlock } from '../components/Skeleton';
 import { type MediaContextMenuKind, useMediaContextMenu } from '../contexts/media-context-menu';
 import {
-    type DownloadEntry,
     enqueueCollectionDownload,
+    getDownloadRegistry,
     subscribeDownloads,
 } from '../services/download-manager';
 import { formatQualityProfile } from '../services/quality-badge-assets';
@@ -41,11 +41,8 @@ import { styles } from '../theme/styles';
 import { colors } from '../theme/tokens';
 import { handleOpenDetailInfo } from '../handlers/info-handlers';
 import { triggerImpact } from '../services/haptics';
-import {
-    IDLE_DOWNLOAD_PROGRESS,
-    pickLatestEntryPerTrack,
-    summarizeDownloadEntries,
-} from '../utils/download-progress';
+import { getDownloadedCollectionKey } from '../utils/download-keys';
+import { IDLE_DOWNLOAD_PROGRESS, summarizeDownloadEntries } from '../utils/download-progress';
 import { getDetailTypeLabel } from '../utils/media-detail';
 import { detailHasHiRes } from '../utils/media-quality';
 
@@ -106,30 +103,10 @@ const DetailDownloadButton = memo(function DetailDownloadButton({
     serverConnection: ServerAuthenticationResult | null;
 }) {
     const [isDownloadRequested, setIsDownloadRequested] = useState(false);
-    const [collectionDownloads, setCollectionDownloads] = useState<DownloadEntry[]>([]);
+    const [downloadAggregate, setDownloadAggregate] = useState(IDLE_DOWNLOAD_PROGRESS);
 
     useEffect(() => {
         setIsDownloadRequested(false);
-    }, [detail.id, detail.source.id]);
-
-    useEffect(() => {
-        const unsubscribe = subscribeDownloads((entries) => {
-            const nextDownloads = entries.filter(
-                (entry) =>
-                    entry.collection.sourceId === detail.source.id &&
-                    entry.collection.id === detail.id,
-            );
-            // A row nothing happened to is the same object as before.
-            setCollectionDownloads((held) =>
-                held.length === nextDownloads.length &&
-                held.every((entry, index) => entry === nextDownloads[index])
-                    ? held
-                    : nextDownloads,
-            );
-        });
-        return () => {
-            unsubscribe();
-        };
     }, [detail.id, detail.source.id]);
 
     const expectedDownloadTrackIds = useMemo(() => {
@@ -147,23 +124,40 @@ const DetailDownloadButton = memo(function DetailDownloadButton({
         return [];
     }, [detail.tracks, detail.type]);
 
-    const downloadAggregate = useMemo(() => {
-        const latestByTrackId = pickLatestEntryPerTrack(collectionDownloads);
-        // An audiobook's files are decided server-side, so there is no track
-        // list to divide by — its own entries are the whole truth.
-        if (detail.type === MobileMediaDetailType.AUDIOBOOK) {
-            return summarizeDownloadEntries([...latestByTrackId.values()], {
-                requested: isDownloadRequested,
-            });
-        }
-        if (expectedDownloadTrackIds.length === 0) {
-            return IDLE_DOWNLOAD_PROGRESS;
-        }
-        return summarizeDownloadEntries(
-            expectedDownloadTrackIds.map((trackId) => latestByTrackId.get(trackId)),
-            { requested: isDownloadRequested },
-        );
-    }, [collectionDownloads, detail.type, expectedDownloadTrackIds, isDownloadRequested]);
+    useEffect(() => {
+        const collectionKey = getDownloadedCollectionKey(detail.source.id, detail.id);
+        const summarize = () => {
+            const latestByTrackId = getDownloadRegistry().latestPerTrack(collectionKey);
+            // An audiobook's files are decided server-side, so there is no track
+            // list to divide by — its own entries are the whole truth.
+            if (detail.type === MobileMediaDetailType.AUDIOBOOK) {
+                return summarizeDownloadEntries([...(latestByTrackId?.values() ?? [])], {
+                    requested: isDownloadRequested,
+                });
+            }
+            if (expectedDownloadTrackIds.length === 0) {
+                return IDLE_DOWNLOAD_PROGRESS;
+            }
+            return summarizeDownloadEntries(
+                expectedDownloadTrackIds.map((trackId) => latestByTrackId?.get(trackId)),
+                { requested: isDownloadRequested },
+            );
+        };
+        const update = () => {
+            const next = summarize();
+            setDownloadAggregate((held) =>
+                held.active === next.active &&
+                held.completed === next.completed &&
+                Math.abs(held.progress - next.progress) < 0.005
+                    ? held
+                    : next,
+            );
+        };
+        update();
+        return subscribeDownloads(({ collectionKeys }) => {
+            if (collectionKeys.has(collectionKey)) update();
+        });
+    }, [detail.id, detail.source.id, detail.type, expectedDownloadTrackIds, isDownloadRequested]);
 
     const handleDownloadDetail = async () => {
         // Visual feedback comes from the circular download glyph and the

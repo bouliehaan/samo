@@ -26,6 +26,7 @@ import {
     type LibrarySort,
     type MediaTypeCollectionKey,
 } from '../types/library-tab';
+import { compareText } from '../utils/compare-text';
 import { getHomeDisplaySections } from '../utils/home-display';
 import { buildMediaTypeGridItems, buildMediaTypeShelves } from '../utils/media-type-shelves';
 import { EmptyServerBackedScreen } from './EmptyServerBackedScreen';
@@ -121,7 +122,7 @@ export const MediaTypeGridScreen = memo(function MediaTypeGridScreen({
     const sortedGridItems = useMemo(() => {
         if (mediaType !== 'audiobooks') return gridItems;
         if (audiobookSort === 'name') {
-            return [...gridItems].sort((a, b) => a.title.localeCompare(b.title));
+            return [...gridItems].sort((a, b) => compareText(a.title, b.title));
         }
         // 'recents' — the mirror read already returns the collection
         // newest-added first, so this is the order the grid is built in.

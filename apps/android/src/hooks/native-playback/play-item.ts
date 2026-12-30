@@ -5,7 +5,9 @@ import {
     getAndroidAudioDeviceInfo,
     isAndroidNativePlaybackAvailable,
     playAndroidAudio,
+    prepareNativeQueue,
     shouldMirrorPlaybackQueueToNative,
+    syncAndroidNativePlaybackQueue,
 } from '../../services/audio-playback';
 import { getPlaybackQueue, setPlaybackQueue } from '../../state/playback-queue-store';
 import { getAndroidPlaybackState, setAndroidPlaybackState } from '../../state/playback-store';
@@ -342,15 +344,26 @@ export const playQueuedItem = async (
             return;
         }
 
+        const queuePayload = nativeQueue
+            ? await prepareNativeQueue(nativeQueue, ctx.serverConnectionsRef.current)
+            : undefined;
+        if (!isCurrentPlaybackSession()) return;
+        const preparedFrom = getPlaybackQueue()?.items;
+
         // The player starts at the item's start position itself.
         const event = await playAndroidAudio(
             playable,
             session.id,
             nativeItem,
-            nativeQueue,
+            queuePayload,
             ctx.serverConnectionsRef.current,
         );
         if (!isCurrentPlaybackSession()) return;
+        // Something was added to Up Next, or moved in it, while the queue was
+        // being made ready: what the player was just given is without it.
+        if (nativeQueue && preparedFrom !== nativeQueue.items) {
+            syncAndroidNativePlaybackQueue(getPlaybackQueue(), ctx.serverConnectionsRef.current);
+        }
 
         const deviceInfo = await deviceInfoPromise;
         if (!isCurrentPlaybackSession()) return;

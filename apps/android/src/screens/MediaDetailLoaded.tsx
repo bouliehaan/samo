@@ -38,6 +38,7 @@ import { ArtistDetailSections } from './ArtistDetailSections';
 import { DetailHeroArtwork, MediaDetailCollapsedTopbar, MediaDetailHero } from './MediaDetailHero';
 import { MediaDetailTrackRow } from './MediaDetailTrackRow';
 import { PlaylistFloatingSearch } from './PlaylistFloatingSearch';
+import { compareTextLoosely } from '../utils/compare-text';
 import { describeError } from '../utils/error-message';
 
 // Stable-identity placeholder rows for the loading state, so the unified detail
@@ -213,7 +214,7 @@ export const MediaDetailLoaded = memo(function MediaDetailLoaded({
         const sorted = [...filtered].sort((left, right) => {
             const leftKey = playlistSort === 'artist' ? (left.artist ?? '') : (left.title ?? '');
             const rightKey = playlistSort === 'artist' ? (right.artist ?? '') : (right.title ?? '');
-            return leftKey.localeCompare(rightKey, undefined, { sensitivity: 'base' });
+            return compareTextLoosely(leftKey, rightKey);
         });
         return playlistSortAsc ? sorted : sorted.reverse();
     }, [

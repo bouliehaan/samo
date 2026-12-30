@@ -20,7 +20,7 @@ import {
 } from '../utils/recent-content-dedupe';
 import { buildCatalogHomeContent, type HomeLiveSections } from './catalog/catalog-reads';
 import { type CatalogSyncState, getCatalogSyncStates } from './catalog/catalog-sync-state';
-import { reconcileHomeContent } from './home-content';
+import { deepEqual, reconcileHomeContent } from './home-content';
 import { homeHeroAccountKey, loadHomeHeroRecommendation } from './home-hero-visit';
 import { buildHomeLoadKey, dedupeInFlight } from './in-flight-requests';
 import { traceAsync } from './jank-trace';
@@ -78,13 +78,14 @@ const paintHome = async (
     if (content) {
         const pruneNow = prunePending;
         prunePending = false;
-        setHomeContentState((current) => ({
-            content:
-                current.status === 'loaded'
-                    ? reconcileHomeContent(current.content, content, { prune: pruneNow })
-                    : content,
-            status: 'loaded',
-        }));
+        setHomeContentState((current) => {
+            if (current.status !== 'loaded') {
+                return { content, status: 'loaded' };
+            }
+            const next = reconcileHomeContent(current.content, content, { prune: pruneNow });
+            // The same page: nothing on screen has to render for it.
+            return next === current.content ? current : { content: next, status: 'loaded' };
+        });
     } else {
         // Nothing on the phone. That is "loading" only until a sync of this
         // server has finished: after one, the library is empty or the sync
@@ -187,8 +188,15 @@ export const refreshHomeHeroes = async (): Promise<void> => {
         const mine = homeHeroAccountKey(serverConnection);
         // An announcement needs live evidence: a stale one does not linger.
         const heroes = await loadHomeHeroRecommendation(serverConnection).catch(() => []);
-        if (account === mine) {
-            live = { ...live, heroes, heroesLoaded: true };
+        if (account !== mine) {
+            return;
+        }
+        // Asked every minute and at every visit to Home, and nearly always
+        // answered the same. Reading all of Home again for that is work in the
+        // way of the very tap that opened it.
+        const isNews = !live.heroesLoaded || !deepEqual(live.heroes, heroes);
+        live = { ...live, heroes, heroesLoaded: true };
+        if (isNews) {
             await paintHome(serverConnection);
         }
     });

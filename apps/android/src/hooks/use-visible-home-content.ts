@@ -25,10 +25,10 @@ export const useVisibleHomeContentState = () => {
     const homeContentState = useAppNavigationSelector((state) => state.homeContentState);
     const serverConnection = useAuthSessionSelector((state) => state.serverConnection);
     const isOffline = useNetworkSelector((state) => state.isOffline);
-    // Guarded: while online this stays a stable null, so download-snapshot
-    // churn never re-renders the Home surface through this hook.
+    // Null while online, where nothing below needs it: the list is a new one for
+    // every song that finishes, and Home would render again for each.
     const downloadedCollections = useDownloadsSelector((state) =>
-        state.downloadedCollections.length > 0 ? state.downloadedCollections : null,
+        isOffline && state.downloadedCollections.length > 0 ? state.downloadedCollections : null,
     );
 
     return useMemo(() => {

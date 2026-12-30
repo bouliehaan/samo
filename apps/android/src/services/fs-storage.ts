@@ -27,10 +27,7 @@ let dirReady: Promise<string> | null = null;
 const ensureDir = (): Promise<string> => {
     dirReady ??= (async () => {
         const dir = getDir();
-        const info = await FileSystem.getInfoAsync(dir);
-        if (!info.exists) {
-            await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
-        }
+        await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
         return dir;
     })().catch((error: unknown) => {
         dirReady = null;

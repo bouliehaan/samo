@@ -1,4 +1,5 @@
 import { type DownloadEntry } from '../services/download-manager';
+import { createBreather } from './time-slice';
 
 // Pure helpers for holding the downloads registry against the files that are
 // actually on the SD card. All I/O (listing the tree, checking a path) is the
@@ -30,27 +31,39 @@ const decode = (value: string): string => {
 
 /**
  * The card's files by address. One document can be written down with or without
- * percent-encoding, and by its whole URI or only the document id at its end, so
- * each file is filed under all of these.
+ * percent-encoding, and by its whole URI or only the document id at its end. The
+ * registry nearly always has it exactly as the card gives it, so those are all
+ * that is made at first; the other spellings, a decode or two for every file on
+ * the card, only when one is not found that way.
  */
-export type CardIndex = Map<string, CardFile>;
+export interface CardIndex {
+    byUri: Map<string, CardFile>;
+    files: CardFile[];
+    otherwise: Map<string, CardFile> | null;
+}
 
-const getUriKeys = (uri: string): string[] => {
+const getOtherSpellings = (uri: string): string[] => {
     const tail = uri.split('/').pop() ?? uri;
-    return [uri, decode(uri), tail, decode(tail)];
+    return [decode(uri), tail, decode(tail)];
 };
 
-export const indexCardFiles = (files: CardFile[]): CardIndex => {
-    const index: CardIndex = new Map();
-    for (const file of files) {
-        for (const key of getUriKeys(file.uri)) index.set(key, file);
-    }
-    return index;
-};
+export const indexCardFiles = (files: CardFile[]): CardIndex => ({
+    byUri: new Map(files.map((file) => [file.uri, file])),
+    files,
+    otherwise: null,
+});
 
 export const findCardFile = (index: CardIndex, uri: string): CardFile | undefined => {
-    for (const key of getUriKeys(uri)) {
-        const file = key ? index.get(key) : undefined;
+    const exact = index.byUri.get(uri);
+    if (exact) return exact;
+    if (!index.otherwise) {
+        index.otherwise = new Map();
+        for (const file of index.files) {
+            for (const key of getOtherSpellings(file.uri)) index.otherwise.set(key, file);
+        }
+    }
+    for (const key of [uri, ...getOtherSpellings(uri)]) {
+        const file = key ? (index.byUri.get(key) ?? index.otherwise.get(key)) : undefined;
         if (file) return file;
     }
     return undefined;
@@ -76,6 +89,7 @@ export const isSidecarRecoverable = (entry: DownloadEntry): boolean =>
     entry.status === 'completed' && !!entry.localUri;
 
 const isInTree = (uri: string, treeUri: string): boolean =>
+    uri.startsWith(`${treeUri}/document/`) ||
     decode(uri).startsWith(`${decode(treeUri)}/document/`);
 
 /** All of the song is in `file`. A card that filled up holds empty and cut ones. */
@@ -97,17 +111,20 @@ export const REGISTRY_SIDECAR_FILENAME = 'samo-download-registry.json';
  * doesn't. A file in another folder, from before the user
  * picked this one, was not looked for and is not missed.
  */
-export const holdAgainstCard = (
+export const holdAgainstCard = async (
     entries: DownloadEntry[],
     treeUri: string,
     files: CardFile[],
-): { missingIds: string[]; moved: Record<string, string> } => {
+): Promise<{ missingIds: string[]; moved: Record<string, string> }> => {
+    const breathe = createBreather();
     const index = indexCardFiles(files);
     // A folder that failed to be read can look like an empty one. Our own list is
     // always in there, so a listing without it does not say what is gone.
     const canTellGone = files.some((file) => file.name === REGISTRY_SIDECAR_FILENAME);
     const copies = new Map<string, CardFile[]>();
     for (const file of files) {
+        const pause = breathe();
+        if (pause) await pause;
         const name = stripCopyNumber(file.name);
         const held = copies.get(name);
         if (held) held.push(file);
@@ -121,6 +138,8 @@ export const holdAgainstCard = (
     const missingIds: string[] = [];
     const moved: Record<string, string> = {};
     for (const entry of entries) {
+        const pause = breathe();
+        if (pause) await pause;
         const best = copies
             .get(getCardFileName(entry.trackId))
             ?.find((file) => isWhole(file, entry));

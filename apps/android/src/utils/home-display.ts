@@ -25,6 +25,7 @@ import { isOfflineNow } from '../state/network-state';
 import { getHomeLayoutHint, type HomeLayoutHint } from '../services/home-layout-hint';
 import { traceSync } from '../services/jank-trace';
 import { reconcileHomeDisplaySections } from './home-display-reconcile';
+import { compareText } from './compare-text';
 import { clamp } from './math';
 import { getContentItemKey, mergeContentItemSignals } from './content-item';
 import { getLibraryMediaType } from './library-display';
@@ -46,7 +47,7 @@ const sortHomeItemsByLastPlayed = (items: MobileHomeItem[]): MobileHomeItem[] =>
         if (rightPlayed !== leftPlayed) {
             return rightPlayed - leftPlayed;
         }
-        return left.title.localeCompare(right.title);
+        return compareText(left.title, right.title);
     });
 
 /** Drop repeats within a single shelf, keeping first-seen order, keyed exactly
@@ -330,16 +331,23 @@ export const sortHomeItemsByRecents = <T extends AndroidRecentContentSourceItem>
     recentItems: AndroidRecentContentItem[],
 ): T[] => {
     const recentItemsByKey = new Map(recentItems.map((item) => [item.key, item]));
+    // Looked up once per item, not once per comparison.
+    const recentAt = new Map(
+        items.map((item) => [
+            item,
+            recentItemsByKey.get(getRecentContentItemKey(item))?.selectedAt ?? 0,
+        ]),
+    );
 
     return [...items].sort((left, right) => {
-        const leftRecentAt = recentItemsByKey.get(getRecentContentItemKey(left))?.selectedAt ?? 0;
-        const rightRecentAt = recentItemsByKey.get(getRecentContentItemKey(right))?.selectedAt ?? 0;
+        const leftRecentAt = recentAt.get(left) ?? 0;
+        const rightRecentAt = recentAt.get(right) ?? 0;
 
         if (leftRecentAt !== rightRecentAt) {
             return rightRecentAt - leftRecentAt;
         }
 
-        return left.title.localeCompare(right.title);
+        return compareText(left.title, right.title);
     });
 };
 
@@ -475,7 +483,7 @@ export const buildRecentlyAddedHeroRow = (
         const leftAdded = left.addedAt ?? -Infinity;
         const rightAdded = right.addedAt ?? -Infinity;
         if (leftAdded === rightAdded) {
-            return left.title.localeCompare(right.title);
+            return compareText(left.title, right.title);
         }
         return rightAdded - leftAdded;
     });

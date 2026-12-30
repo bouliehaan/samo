@@ -52,6 +52,16 @@ class SamoDownloadsEntryTest {
     }
 
     @Test
+    fun `a changed row is saved as it is now`() {
+        val queued = entry()
+        assertEquals(queued.toJson().toString(), queued.saved)
+        val done = queued.copy(status = SamoDownloads.Status.Completed, localUri = "file:///a")
+        assertEquals(done.toJson().toString(), done.saved)
+        assertTrue(done.saved != queued.saved)
+        assertEquals(queued, entry())
+    }
+
+    @Test
     fun `a download names its server by connection key`() {
         val claim = entry().credentialClaim
         assertEquals("samo:srv-1", claim.connectionKey)

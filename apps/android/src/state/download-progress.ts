@@ -1,44 +1,24 @@
-import { type DownloadEntry, subscribeDownloads } from '../services/download-manager';
 import {
-    getDownloadedCollectionKey,
-    getDownloadedTrackKey,
-} from '../utils/download-keys';
-import {
-    DOWNLOAD_PROGRESS_START,
-    getEntryProgress,
-    pickLatestEntryPerTrack,
-    summarizeDownloadEntries,
-} from '../utils/download-progress';
+    type DownloadEntry,
+    getDownloadRegistry,
+    subscribeDownloads,
+} from '../services/download-manager';
+import { getDownloadedCollectionKey, getDownloadedTrackKey } from '../utils/download-keys';
+import { DOWNLOAD_PROGRESS_START } from '../utils/download-progress';
 import { useStoreSelector } from './use-store-selector';
 
 // ---------------------------------------------------------------------------
 // In-flight download progress, keyed the same way the downloaded tick is.
 //
 // This is deliberately NOT a slice of downloads-state. That store publishes the
-// *finished* picture — key Sets that turn over a handful of times a session —
-// and every screen showing a downloaded tick subscribes to it. Progress ticks
-// arrive up to ~7 times a second while a transfer runs; routing them through
-// that store would wake all of its subscribers on every one. Here the only
-// components woken are the ones drawing an arc, and only when their own number
-// moved.
-//
-// Nothing is published at rest: with no download running both maps are empty
-// and no listener is ever called.
+// *finished* picture, and is only written when a song lands. Progress arrives
+// twice a second while a transfer runs. Here a component is woken only when the
+// number it draws has moved, and each number is read straight from the registry,
+// so a change costs the arcs on screen and not the length of the queue.
 // ---------------------------------------------------------------------------
 
 export type DownloadProgressScope = 'collection' | 'track';
 
-type DownloadProgressIndex = {
-    collections: ReadonlyMap<string, number>;
-    tracks: ReadonlyMap<string, number>;
-};
-
-const EMPTY_INDEX: DownloadProgressIndex = {
-    collections: new Map(),
-    tracks: new Map(),
-};
-
-let progressIndex: DownloadProgressIndex = EMPTY_INDEX;
 const progressListeners = new Set<() => void>();
 
 // Collections/tracks a download has been asked for, against the wall clock at
@@ -57,18 +37,7 @@ const collectionExpectations = new Map<string, number>();
 // fidelity and stops fractional jitter from re-rendering a tile.
 const quantize = (progress: number) => Math.round(progress * 100) / 100;
 
-const sameProgress = (
-    a: ReadonlyMap<string, number>,
-    b: ReadonlyMap<string, number>,
-): boolean => {
-    if (a.size !== b.size) return false;
-    for (const [key, value] of a) {
-        if (b.get(key) !== value) return false;
-    }
-    return true;
-};
-
-const retireCoveredRequests = (entries: DownloadEntry[]) => {
+const retireCoveredRequests = (entries: readonly DownloadEntry[]) => {
     if (requestedCollections.size === 0 && requestedTracks.size === 0) return;
     for (const entry of entries) {
         const collectionKey = getDownloadedCollectionKey(
@@ -87,95 +56,34 @@ const retireCoveredRequests = (entries: DownloadEntry[]) => {
     }
 };
 
-const buildProgressIndex = (entries: DownloadEntry[]): DownloadProgressIndex => {
-    retireCoveredRequests(entries);
-
-    // Pass 1: which collections have anything in flight? A registry that has
-    // been in use for a while holds thousands of finished entries and none of
-    // them can contribute to an arc.
-    const liveCollectionKeys = new Set<string>();
-    for (const entry of entries) {
-        if (entry.status !== 'queued' && entry.status !== 'downloading') continue;
-        liveCollectionKeys.add(
-            getDownloadedCollectionKey(entry.collection.sourceId, entry.collection.id),
-        );
-    }
-
-    // Pass 2: gather only those collections, newest entry per track.
-    const byCollection = new Map<string, DownloadEntry[]>();
-    for (const entry of entries) {
-        const key = getDownloadedCollectionKey(
-            entry.collection.sourceId,
-            entry.collection.id,
-        );
-        if (!liveCollectionKeys.has(key)) continue;
-        const bucket = byCollection.get(key);
-        if (bucket) {
-            bucket.push(entry);
-        } else {
-            byCollection.set(key, [entry]);
-        }
-    }
-
-    const collections = new Map<string, number>();
-    const tracks = new Map<string, number>();
-    for (const [key, bucket] of byCollection) {
-        const latest = [...pickLatestEntryPerTrack(bucket).values()];
-        const summary = summarizeDownloadEntries(latest, {
-            expectedCount: collectionExpectations.get(key),
-        });
-        // A finished collection hands over to the downloaded tick — one badge at
-        // a time, and no arc left sitting at 100%.
-        if (summary.active && !summary.completed) {
-            collections.set(key, quantize(summary.progress));
-        }
-        for (const entry of latest) {
-            if (entry.status !== 'queued' && entry.status !== 'downloading') continue;
-            tracks.set(
-                getDownloadedTrackKey(entry.collection.sourceId, entry.trackId),
-                quantize(getEntryProgress(entry)),
-            );
-        }
-    }
-
-    for (const key of requestedCollections.keys()) {
-        if (!collections.has(key)) {
-            collections.set(key, DOWNLOAD_PROGRESS_START);
-        }
-    }
-    for (const key of requestedTracks.keys()) {
-        if (!tracks.has(key)) {
-            tracks.set(key, DOWNLOAD_PROGRESS_START);
-        }
-    }
-
-    // An expectation only exists to steady an arc that is on screen.
-    for (const key of collectionExpectations.keys()) {
-        if (!collections.has(key)) {
-            collectionExpectations.delete(key);
-        }
-    }
-
-    return { collections, tracks };
+const getCollectionProgress = (key: string): number => {
+    const summary = getDownloadRegistry().getCollectionProgress(
+        key,
+        collectionExpectations.get(key),
+    );
+    // A finished collection hands over to the downloaded tick — one badge at a
+    // time, and no arc left sitting at 100%.
+    if (summary?.active && !summary.completed) return quantize(summary.progress);
+    return requestedCollections.has(key) ? DOWNLOAD_PROGRESS_START : 0;
 };
 
-let latestEntries: DownloadEntry[] = [];
+const getTrackProgress = (key: string): number => {
+    const progress = getDownloadRegistry().getTrackProgress(key);
+    if (progress !== null) return quantize(progress);
+    return requestedTracks.has(key) ? DOWNLOAD_PROGRESS_START : 0;
+};
 
-const republish = () => {
-    const next = buildProgressIndex(latestEntries);
-    if (
-        sameProgress(next.collections, progressIndex.collections) &&
-        sameProgress(next.tracks, progressIndex.tracks)
-    ) {
-        return;
+const publish = () => {
+    // An expectation only exists to steady an arc that is on screen.
+    for (const key of collectionExpectations.keys()) {
+        if (getCollectionProgress(key) === 0) collectionExpectations.delete(key);
     }
-    progressIndex = next;
     progressListeners.forEach((listener) => listener());
 };
 
-subscribeDownloads((entries) => {
-    latestEntries = entries;
-    republish();
+subscribeDownloads(({ changed }) => {
+    retireCoveredRequests(changed);
+    publish();
 });
 
 const subscribeProgress = (listener: () => void): (() => void) => {
@@ -205,7 +113,7 @@ export const markDownloadRequested = (
     } else if (!requestedTracks.has(key)) {
         requestedTracks.set(key, Date.now());
     }
-    republish();
+    publish();
 };
 
 /**
@@ -220,7 +128,7 @@ export const clearDownloadRequested = (scope: DownloadProgressScope, key: string
     } else {
         requestedTracks.delete(key);
     }
-    republish();
+    publish();
 };
 
 /**
@@ -228,12 +136,8 @@ export const clearDownloadRequested = (scope: DownloadProgressScope, key: string
  * not an object, so the selector bails out on every tick that didn't move THIS
  * item — see the note in `use-store-selector`.
  */
-export const useDownloadProgress = (
-    scope: DownloadProgressScope,
-    key: string | null,
-): number =>
-    useStoreSelector(subscribeProgress, () => progressIndex, (index) => {
+export const useDownloadProgress = (scope: DownloadProgressScope, key: string | null): number =>
+    useStoreSelector(subscribeProgress, getDownloadRegistry, () => {
         if (!key) return 0;
-        const map = scope === 'collection' ? index.collections : index.tracks;
-        return map.get(key) ?? 0;
+        return scope === 'collection' ? getCollectionProgress(key) : getTrackProgress(key);
     });

@@ -6,6 +6,7 @@ import {
     subscribePlaybackQueue,
 } from '../state/playback-queue-store';
 import { safeParseJson } from '../utils/json';
+import { parseRows, stringifyRows } from '../utils/json-rows';
 
 /**
  * The play queue, kept across the app being killed. Without it Play after a
@@ -41,6 +42,29 @@ const sameContents = (left: Contents, right: Contents): boolean =>
 const isSaved = (queue: AndroidPlaybackQueue | null): boolean =>
     sameContents(contentsOf(queue), saved) && (queue === null || queue.index === savedIndex);
 
+// The items last and one to a line: see json-rows.
+const ITEMS = '"items":';
+
+const stringifyQueue = async ({ items, ...rest }: AndroidPlaybackQueue): Promise<string> =>
+    `${JSON.stringify(rest).slice(0, -1)},${ITEMS}${await stringifyRows(items)}}`;
+
+const parseQueue = async (raw: string): Promise<unknown> => {
+    const at = raw.indexOf(`${ITEMS}[\n`);
+    if (at === -1) return safeParseJson<unknown>(raw);
+    const rest = safeParseJson<object>(`${raw.slice(0, at)}${ITEMS}[]}`);
+    const items = await parseRows(raw.slice(at + ITEMS.length, -1));
+    return rest && items ? { ...rest, items } : null;
+};
+
+/** One save after the other, so that a long queue cannot land on a later one. */
+let writes: Promise<void> = Promise.resolve();
+const enqueueWrite = (work: () => Promise<unknown>): void => {
+    writes = writes.then(work).then(
+        () => undefined,
+        () => undefined,
+    );
+};
+
 const write = (): void => {
     timer = undefined;
     const queue = getPlaybackQueue();
@@ -49,15 +73,18 @@ const write = (): void => {
         saved = contents;
         if (!queue || !contents) {
             savedIndex = -1;
-            void fsDeleteItem(QUEUE_KEY);
-            void fsDeleteItem(INDEX_KEY);
+            enqueueWrite(() => Promise.all([fsDeleteItem(QUEUE_KEY), fsDeleteItem(INDEX_KEY)]));
             return;
         }
-        void fsSetItem(QUEUE_KEY, JSON.stringify(queue));
+        enqueueWrite(async () => {
+            const text = await stringifyQueue(queue);
+            // Replaced while it was being written out: the next save has it.
+            if (saved === contents) await fsSetItem(QUEUE_KEY, text);
+        });
     }
     if (queue && queue.index !== savedIndex) {
         savedIndex = queue.index;
-        void fsSetItem(INDEX_KEY, String(queue.index));
+        enqueueWrite(() => fsSetItem(INDEX_KEY, String(queue.index)));
     }
 };
 
@@ -94,7 +121,7 @@ export const installPlaybackQueuePersistence = async (): Promise<void> => {
     installed = true;
 
     const [rawQueue, rawIndex] = await Promise.all([fsGetItem(QUEUE_KEY), fsGetItem(INDEX_KEY)]);
-    const stored = rawQueue ? safeParseJson<unknown>(rawQueue) : null;
+    const stored = rawQueue ? await parseQueue(rawQueue) : null;
     // Something started playing while the files were read: its queue is the one.
     if (isStoredQueue(stored) && getPlaybackQueue() === null) {
         const index = Number(rawIndex ?? stored.index);

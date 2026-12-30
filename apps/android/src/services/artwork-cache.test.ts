@@ -59,6 +59,26 @@ describe('artwork cache', () => {
         expect(second.peekArtworkLocalUri(OTHER)).not.toBeNull();
     });
 
+    // The phone adds up every file in a folder to say anything about it, and this
+    // one holds the whole library's covers.
+    it('never asks about the folder itself, however many covers it fetches', async () => {
+        const asked = vi.spyOn(memory, 'getInfoAsync');
+        const { prefetchArtworkUrls } = await load();
+        await prefetchArtworkUrls([{ uri: COVER }, { uri: OTHER }]);
+        expect(
+            [...memory.files.values()].filter((text) => text.startsWith('downloaded')),
+        ).toHaveLength(2);
+        expect(asked.mock.calls.map(([uri]) => uri)).not.toContain(DIR);
+    });
+
+    it('makes its folder again after it was cleared', async () => {
+        const { clearArtworkCache, getArtworkLocalUri } = await load();
+        await getArtworkLocalUri(COVER);
+        await clearArtworkCache();
+        expect(await getArtworkLocalUri(OTHER)).not.toBeNull();
+        expect(memory.dirs.has(DIR)).toBe(true);
+    });
+
     it('starts over for covers kept under another naming scheme', async () => {
         memory.dirs.add(DIR);
         memory.files.set(`${DIR}oldname`, 'cover');
@@ -88,7 +108,8 @@ describe('artwork cache', () => {
     });
 
     it('tells only the views waiting for the cover that landed', async () => {
-        const { getArtworkCacheSizeBytes, getArtworkLocalUri, subscribeArtworkCover } = await load();
+        const { getArtworkCacheSizeBytes, getArtworkLocalUri, subscribeArtworkCover } =
+            await load();
         await getArtworkCacheSizeBytes();
         const waiting = vi.fn();
         const other = vi.fn();

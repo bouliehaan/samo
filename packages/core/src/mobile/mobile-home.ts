@@ -71,6 +71,9 @@ import {
     samoChannelNowPlayingLine,
 } from './mobile-radio-metadata';
 
+/** Set up once: `localeCompare` sets its rules up again on every call in Hermes. */
+const TITLE_COLLATOR = new Intl.Collator();
+
 /** Cached formatter – avoids re-creating Intl.DateTimeFormat per episode. */
 const episodeDateFormat = new Intl.DateTimeFormat(undefined, {
     day: 'numeric',
@@ -913,7 +916,7 @@ const sortHomeItemsByLastPlayed = (items: MobileHomeItem[]): MobileHomeItem[] =>
         if (rightPlayed !== leftPlayed) {
             return rightPlayed - leftPlayed;
         }
-        return left.title.localeCompare(right.title);
+        return TITLE_COLLATOR.compare(left.title, right.title);
     });
 
 const SAMO_DISCOVERY_POOL_LIMIT = 120;

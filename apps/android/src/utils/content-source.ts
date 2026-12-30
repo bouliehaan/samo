@@ -43,14 +43,18 @@ export const getContentSourceFromDownloadCollection = (
 ): MobileContentSource | undefined =>
     getSourceFromSourceId(collection.sourceId, serverConnection);
 
+/** The key of the server an item plays from, as the item records it. */
+export const getPlaybackItemSourceId = (
+    item: Pick<MobilePlayableAudio, 'contentSourceId' | 'id'>,
+): string | undefined =>
+    item.contentSourceId ??
+    item.id.match(/^([^:]+:[^:]+):(?:music|audiobook|podcast(?:-episode)?|radio):/)?.[1];
+
 export const getContentSourceFromPlaybackItem = (
     item: Pick<MobilePlayableAudio, 'contentSourceId' | 'id'>,
     serverConnection: ServerAuthenticationResult | null,
 ): MobileContentSource | undefined => {
-    const idPrefixMatch = item.id.match(
-        /^([^:]+:[^:]+):(?:music|audiobook|podcast(?:-episode)?|radio):/,
-    );
-    const sourceId = item.contentSourceId ?? idPrefixMatch?.[1];
+    const sourceId = getPlaybackItemSourceId(item);
     if (!sourceId) {
         return undefined;
     }

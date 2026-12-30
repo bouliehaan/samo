@@ -20,6 +20,7 @@ import { triggerImpact } from '../services/haptics';
 import { styles } from '../theme/styles';
 import { LIBRARY_SORTS, type LibrarySort } from '../types/library-tab';
 import { type PlaylistsScreenProps } from '../types/playlists';
+import { compareText } from '../utils/compare-text';
 import { getSectionsById, sortHomeItemsByRecents } from '../utils/home-display';
 import { type LibraryDisplayItem } from '../types/library-display';
 import { toLibraryDisplayItem } from '../utils/library-display';
@@ -53,7 +54,7 @@ export const PlaylistsScreen = memo(({
     const playlists = useMemo(
         () =>
             activeSort === 'name'
-                ? [...basePlaylists].sort((left, right) => left.title.localeCompare(right.title))
+                ? [...basePlaylists].sort((left, right) => compareText(left.title, right.title))
                 : sortHomeItemsByRecents(basePlaylists, recentItems),
         [activeSort, basePlaylists, recentItems],
     );

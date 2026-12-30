@@ -33,23 +33,6 @@ export const getEntryProgress = (entry: DownloadEntry | undefined): number => {
 };
 
 /**
- * A retried track leaves more than one entry behind, so the newest enqueue is
- * the one that describes where that track actually stands.
- */
-export const pickLatestEntryPerTrack = (
-    entries: DownloadEntry[],
-): Map<string, DownloadEntry> => {
-    const latest = new Map<string, DownloadEntry>();
-    for (const entry of entries) {
-        const current = latest.get(entry.trackId);
-        if (!current || entry.enqueuedAt > current.enqueuedAt) {
-            latest.set(entry.trackId, entry);
-        }
-    }
-    return latest;
-};
-
-/**
  * Roll a collection's entries up into one arc.
  *
  * `expectedCount` is the number of tracks the collection is KNOWN to contain —
@@ -68,27 +51,51 @@ export const summarizeDownloadEntries = (
     entries: (DownloadEntry | undefined)[],
     options?: { expectedCount?: number; requested?: boolean },
 ): DownloadProgressSummary => {
+    const tally = { ...EMPTY_DOWNLOAD_TALLY, count: entries.length };
+    for (const entry of entries) {
+        if (entry?.status === 'completed') tally.completed += 1;
+        if (entry?.status === 'queued' || entry?.status === 'downloading') tally.pending += 1;
+        tally.progress += getEntryProgress(entry);
+    }
+    return summarizeDownloadTally(tally, options);
+};
+
+/** What the arc needs to know of a collection's songs, however it was counted. */
+export type DownloadTally = {
+    completed: number;
+    count: number;
+    /** Queued or transferring. */
+    pending: number;
+    /** Sum of every song's {@link getEntryProgress}. */
+    progress: number;
+};
+
+export const EMPTY_DOWNLOAD_TALLY: DownloadTally = {
+    completed: 0,
+    count: 0,
+    pending: 0,
+    progress: 0,
+};
+
+/** {@link summarizeDownloadEntries}, from totals already kept. */
+export const summarizeDownloadTally = (
+    tally: DownloadTally,
+    options?: { expectedCount?: number; requested?: boolean },
+): DownloadProgressSummary => {
     const requested = options?.requested ?? false;
-    const denominator = Math.max(options?.expectedCount ?? 0, entries.length);
+    const denominator = Math.max(options?.expectedCount ?? 0, tally.count);
     if (denominator === 0) {
         return requested
             ? { active: true, completed: false, progress: DOWNLOAD_PROGRESS_START }
             : IDLE_DOWNLOAD_PROGRESS;
     }
-    const completed =
-        entries.length >= denominator &&
-        entries.every((entry) => entry?.status === 'completed');
-    const pending = entries.some(
-        (entry) => entry?.status === 'queued' || entry?.status === 'downloading',
-    );
-    if (!completed && !pending && !requested) {
+    const completed = tally.completed >= denominator;
+    if (!completed && tally.pending === 0 && !requested) {
         // Nothing in flight and not everything landed: a part-failed or
         // part-cancelled collection is the downloaded tick's business, not the
         // arc's. Leaving a frozen half-arc up would be worse than saying nothing.
         return IDLE_DOWNLOAD_PROGRESS;
     }
-    const raw =
-        entries.reduce((sum, entry) => sum + getEntryProgress(entry), 0) / denominator;
     return {
         active: true,
         completed,
@@ -96,6 +103,6 @@ export const summarizeDownloadEntries = (
         // Mid-enqueue the registry holds three of an album's twelve tracks, all
         // queued, which averages out to less than the arc already showed — and
         // an arc that shrinks while a download runs reads as a fault.
-        progress: Math.min(1, Math.max(DOWNLOAD_PROGRESS_START, raw)),
+        progress: Math.min(1, Math.max(DOWNLOAD_PROGRESS_START, tally.progress / denominator)),
     };
 };

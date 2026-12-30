@@ -2,11 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { type DownloadEntry, type DownloadStatus } from '../services/download-manager';
 
-import {
-    DOWNLOAD_PROGRESS_START,
-    pickLatestEntryPerTrack,
-    summarizeDownloadEntries,
-} from './download-progress';
+import { DOWNLOAD_PROGRESS_START, summarizeDownloadEntries } from './download-progress';
 
 const entry = (
     over: Partial<DownloadEntry> & { id: string; status: DownloadStatus },
@@ -119,16 +115,5 @@ describe('summarizeDownloadEntries', () => {
         const summary = summarizeDownloadEntries([entry({ id: 'a', status: 'canceled' })]);
 
         expect(summary.active).toBe(false);
-    });
-});
-
-describe('pickLatestEntryPerTrack', () => {
-    it('keeps the newest enqueue for a retried track', () => {
-        const latest = pickLatestEntryPerTrack([
-            entry({ enqueuedAt: 1, id: 'first', status: 'failed', trackId: 'track-1' }),
-            entry({ enqueuedAt: 2, id: 'second', status: 'downloading', trackId: 'track-1' }),
-        ]);
-
-        expect(latest.get('track-1')?.id).toBe('second');
     });
 });

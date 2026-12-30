@@ -37,6 +37,7 @@ import {
     type CatalogItemQuery,
     type CatalogItemSort,
 } from './catalog-repository';
+import { mapInSlices } from '../../utils/time-slice';
 
 const HOME_SECTION_ITEM_LIMIT = 24;
 
@@ -59,8 +60,7 @@ const DETAIL_TYPE_BY_ITEM_TYPE: Record<string, MobileMediaDetailType | undefined
     [MobileHomeItemType.PODCAST]: MobileMediaDetailType.PODCAST,
 };
 
-const isSamoSource = (source: { type?: any } | undefined): boolean =>
-    Boolean(source);
+const isSamoSource = (source: { type?: any } | undefined): boolean => Boolean(source);
 
 /**
  * Stored detail payload → view model. Kotlin-synced rows hold the RAW server
@@ -160,10 +160,8 @@ export const hydrateCatalogTrack = (
 const hydrateCatalogTracks = (
     payloads: unknown[],
     authentication: ServerAuthenticationResult,
-): MobileMediaTrack[] =>
-    payloads
-        .map((payload) => hydrateCatalogTrack(payload, authentication))
-        .filter((track): track is MobileMediaTrack => track !== null);
+): Promise<MobileMediaTrack[]> =>
+    mapInSlices(payloads, (payload) => hydrateCatalogTrack(payload, authentication));
 
 /**
  * Podcast episode rows. Stored in `catalog_track` under the SAME
@@ -189,25 +187,19 @@ const hydrateCatalogPodcastEpisodes = (
     authentication: ServerAuthenticationResult,
     showId: string,
     showArtworkUrl: string | undefined,
-): MobileMediaTrack[] => {
+): Promise<MobileMediaTrack[]> => {
     const streamToken = getCachedSamoStreamToken(authentication);
-    const tracks: MobileMediaTrack[] = [];
-    for (const payload of payloads) {
-        if (!isSamoRawTrackEnvelope(payload)) {
-            continue;
-        }
-        const track = mapSamoPodcastEpisodeTrackFromRaw(
-            authentication,
-            streamToken,
-            payload,
-            showId,
-            showArtworkUrl,
-        );
-        if (track) {
-            tracks.push(track);
-        }
-    }
-    return tracks;
+    return mapInSlices(payloads, (payload) =>
+        isSamoRawTrackEnvelope(payload)
+            ? mapSamoPodcastEpisodeTrackFromRaw(
+                  authentication,
+                  streamToken,
+                  payload,
+                  showId,
+                  showArtworkUrl,
+              )
+            : null,
+    );
 };
 
 /**
@@ -270,8 +262,8 @@ export const loadCatalogMediaDetail = async (
             // per-episode fallback, since most feeds give episodes no art of
             // their own and the mirror row has no other way to reach it.
             const tracks = isPlaylist
-                ? hydrateCatalogTracks(rows, auth)
-                : hydrateCatalogPodcastEpisodes(
+                ? await hydrateCatalogTracks(rows, auth)
+                : await hydrateCatalogPodcastEpisodes(
                       rows,
                       auth,
                       item.id,
@@ -290,7 +282,9 @@ export const loadCatalogMediaDetail = async (
                     ? hydrateDetailPayload(playlistRow, source, serverConnection)
                     : null;
             return {
-                artworkImageId: playlistDetail ? playlistDetail.artworkImageId : item.artworkImageId,
+                artworkImageId: playlistDetail
+                    ? playlistDetail.artworkImageId
+                    : item.artworkImageId,
                 artworkUrl: playlistDetail?.artworkUrl ?? item.artworkUrl,
                 id: item.id,
                 metadataLines: playlistDetail?.metadataLines,
@@ -320,7 +314,7 @@ export const loadCatalogMediaDetail = async (
                 getTracks(source.id, 'album', item.id),
                 loadCatalogAlbumItem(source.id, item.id),
             ]);
-            const tracks = hydrateCatalogTracks(trackRows, auth);
+            const tracks = await hydrateCatalogTracks(trackRows, auth);
             if (tracks.length === 0) {
                 return null;
             }

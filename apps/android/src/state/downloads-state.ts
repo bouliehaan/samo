@@ -1,4 +1,3 @@
-
 import { useStoreSelector } from './use-store-selector';
 
 import {
@@ -10,13 +9,12 @@ import {
     loadArtworkCacheLimitBytes,
     saveArtworkCacheLimitBytes,
 } from '../services/artwork-cache-settings';
-import { subscribeDownloads, tendSdCardDownloads } from '../services/download-manager';
 import {
-    buildDownloadedCollectionSnapshot,
-    EMPTY_DOWNLOADED_COLLECTION_SNAPSHOT,
-    type DownloadedCollectionSnapshot,
-    type DownloadedCollectionSummary,
-} from '../utils/downloaded-collections';
+    getDownloadRegistry,
+    subscribeDownloads,
+    tendSdCardDownloads,
+} from '../services/download-manager';
+import { type DownloadedCollectionSummary } from '../utils/download-registry';
 
 // Offline mode used to live here as `isOfflineMode`, which put a network fact
 // inside the downloads store and left it as the only thing that knew about it.
@@ -25,31 +23,27 @@ import {
 // the three.
 export type DownloadsState = {
     artworkCacheLimitBytes: number;
-    downloadedCollectionKeys: Set<string>;
     downloadedCollections: DownloadedCollectionSummary[];
-    downloadedTrackKeys: Set<string>;
+    /** Is all of this collection here, and nothing of it still to come? */
+    isCollectionDownloaded: (key: string) => boolean;
+    isTrackDownloaded: (key: string) => boolean;
 };
 
 const initialDownloadsState: DownloadsState = {
     artworkCacheLimitBytes: DEFAULT_ARTWORK_CACHE_LIMIT_BYTES,
-    downloadedCollectionKeys: new Set(),
     downloadedCollections: [],
-    downloadedTrackKeys: new Set(),
+    isCollectionDownloaded: (key) => getDownloadRegistry().isCollectionDownloaded(key),
+    isTrackDownloaded: (key) => getDownloadRegistry().isTrackDownloaded(key),
 };
 
 type DownloadsAction =
-    | { type: 'apply-snapshot'; snapshot: DownloadedCollectionSnapshot }
+    | { type: 'downloads-changed'; collections: DownloadedCollectionSummary[] }
     | { type: 'set-artwork-cache-limit'; bytes: number };
 
 const downloadsReducer = (state: DownloadsState, action: DownloadsAction): DownloadsState => {
     switch (action.type) {
-        case 'apply-snapshot':
-            return {
-                ...state,
-                downloadedCollectionKeys: action.snapshot.keys,
-                downloadedCollections: action.snapshot.collections,
-                downloadedTrackKeys: action.snapshot.trackKeys,
-            };
+        case 'downloads-changed':
+            return { ...state, downloadedCollections: action.collections };
         case 'set-artwork-cache-limit':
             return { ...state, artworkCacheLimitBytes: action.bytes };
         default:
@@ -88,12 +82,6 @@ const subscribeDownloadsStore = (listener: () => void): (() => void) => {
 
 const getDownloadsState = () => downloadsState;
 
-// Snapshot cache lives at module level now — previously it was a useRef inside
-// the hook, but it's really cache state for the subscription dedup, not
-// per-component state.
-let downloadedCollectionSnapshotCache: DownloadedCollectionSnapshot =
-    EMPTY_DOWNLOADED_COLLECTION_SNAPSHOT;
-
 // Module-level setters — stable identity, no useCallback needed.
 const setArtworkCacheLimit = (bytes: number) => {
     const next = Math.max(0, Math.round(bytes));
@@ -127,18 +115,13 @@ const bootDownloadsStore = () => {
         dispatchDownloads({ type: 'set-artwork-cache-limit', bytes });
     });
 
-    // Subscribe to native download-manager changes — the snapshot dedup
-    // prevents dispatching when nothing meaningful changed.
-    subscribeDownloads((entries, { progressOnly }) => {
-        // Byte counts can't change what is downloaded, and this walks and sorts
-        // the whole registry to find out.
+    subscribeDownloads(({ progressOnly }) => {
+        // Byte counts can't change what is downloaded.
         if (progressOnly) return;
-        const nextSnapshot = buildDownloadedCollectionSnapshot(entries);
-        if (downloadedCollectionSnapshotCache.signature === nextSnapshot.signature) {
-            return;
-        }
-        downloadedCollectionSnapshotCache = nextSnapshot;
-        dispatchDownloads({ type: 'apply-snapshot', snapshot: nextSnapshot });
+        dispatchDownloads({
+            type: 'downloads-changed',
+            collections: getDownloadRegistry().listDownloadedCollections(),
+        });
     });
 
     // Once the app has drawn itself and settled.

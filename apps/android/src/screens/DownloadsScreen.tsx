@@ -1,18 +1,7 @@
 import { type ServerAuthenticationResult } from '@samo/core/server';
 import { FlashList } from '@shopify/flash-list';
-import {
-    memo,
-    useCallback,
-    useEffect,
-    useMemo,
-    useState,
-} from 'react';
-import {
-    Alert,
-    Pressable,
-    Text,
-    View,
-} from 'react-native';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { Alert, Pressable, Text, View } from 'react-native';
 
 import { ArtworkImage } from '../components/ArtworkImage';
 import { useScrollContentBottomInset } from '../hooks/use-scroll-content-bottom-inset';
@@ -27,6 +16,7 @@ import {
     retryAllFailedDownloads,
     type DownloadEntry,
     type DownloadStatus,
+    getDownloadRegistry,
     getDownloadsRootUri,
     getStorageLocation,
     migrateCompletedDownloadsToStorage,
@@ -111,9 +101,7 @@ const DownloadGroupHeader = memo(function DownloadGroupHeader({
                     width={styles.downloadGroupArtwork.width}
                 />
             ) : (
-                <View
-                    style={[styles.downloadGroupArtwork, styles.downloadGroupArtworkFallback]}
-                />
+                <View style={[styles.downloadGroupArtwork, styles.downloadGroupArtworkFallback]} />
             )}
             <View style={styles.downloadGroupText}>
                 <Text numberOfLines={1} style={styles.downloadGroupTitle}>
@@ -198,9 +186,7 @@ interface DownloadsScreenProps {
 
 /** Scrolls itself: the list is as long as everything on the device. */
 
-export const DownloadsScreen = ({
-    serverConnection,
-}: DownloadsScreenProps) => {
+export const DownloadsScreen = ({ serverConnection }: DownloadsScreenProps) => {
     // Null until the registry has been read, so an empty list is never claimed
     // before we know it is empty.
     const [loadedEntries, setLoadedEntries] = useState<DownloadEntry[] | null>(null);
@@ -216,10 +202,7 @@ export const DownloadsScreen = ({
     const [isDeletingSpares, setIsDeletingSpares] = useState(false);
 
     useEffect(() => {
-        const unsubscribe = subscribeDownloads((next) => setLoadedEntries(next));
-        return () => {
-            unsubscribe();
-        };
+        return subscribeDownloads(() => setLoadedEntries(getDownloadRegistry().list()));
     }, []);
 
     useEffect(() => {
@@ -332,14 +315,13 @@ export const DownloadsScreen = ({
     };
 
     const sortedEntries = useMemo(() => {
-        return [...entries].sort((a, b) => {
-            const orderA = DOWNLOAD_STATUS_ORDER.indexOf(a.status);
-            const orderB = DOWNLOAD_STATUS_ORDER.indexOf(b.status);
-            if (orderA !== orderB) {
-                return orderA - orderB;
-            }
-            return b.enqueuedAt - a.enqueuedAt;
-        });
+        const byStatus = new Map<DownloadStatus, DownloadEntry[]>(
+            DOWNLOAD_STATUS_ORDER.map((status) => [status, []]),
+        );
+        for (const entry of entries) byStatus.get(entry.status)?.push(entry);
+        return [...byStatus.values()].flatMap((group) =>
+            group.sort((a, b) => b.enqueuedAt - a.enqueuedAt),
+        );
     }, [entries]);
 
     const rows = useMemo(() => {
@@ -420,9 +402,7 @@ export const DownloadsScreen = ({
                     onPress={() => void retryAllFailedDownloads()}
                     style={styles.downloadsClearAllButton}
                 >
-                    <Text style={styles.downloadsStorageButtonLabel}>
-                        Retry all failed
-                    </Text>
+                    <Text style={styles.downloadsStorageButtonLabel}>Retry all failed</Text>
                 </Pressable>
             ) : null}
             {sortedEntries.length > 0 ? (
@@ -430,10 +410,7 @@ export const DownloadsScreen = ({
                     accessibilityRole="button"
                     disabled={isClearingAll}
                     onPress={handleClearAll}
-                    style={[
-                        styles.downloadsClearAllButton,
-                        isClearingAll && styles.disabledButton,
-                    ]}
+                    style={[styles.downloadsClearAllButton, isClearingAll && styles.disabledButton]}
                 >
                     <Text
                         style={[
@@ -517,9 +494,7 @@ export const DownloadsScreen = ({
                             onPress={() => void handleResetStorage()}
                             style={styles.downloadsStorageButton}
                         >
-                            <Text style={styles.downloadsStorageButtonLabel}>
-                                Use internal
-                            </Text>
+                            <Text style={styles.downloadsStorageButtonLabel}>Use internal</Text>
                         </Pressable>
                     ) : null}
                 </View>

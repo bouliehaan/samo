@@ -38,6 +38,7 @@ import { styles } from '../theme/styles';
 import { colors } from '../theme/tokens';
 import { LIBRARY_SORTS, type LibrarySort } from '../types/library-tab';
 import { type RadioScreenProps } from '../types/radio';
+import { compareText } from '../utils/compare-text';
 import { getContentItemKey } from '../utils/content-item';
 import { getDisplaySubtitle } from '../utils/playback-time';
 import { getSectionsById, sortHomeItemsByRecents } from '../utils/home-display';
@@ -85,7 +86,7 @@ export const RadioScreen = memo(({
     const stations = section?.items ?? [];
     const sortedStations = useMemo(() => {
         return activeSort === 'name'
-            ? [...stations].sort((left, right) => left.title.localeCompare(right.title))
+            ? [...stations].sort((left, right) => compareText(left.title, right.title))
             : sortHomeItemsByRecents(stations, recentItems);
     }, [activeSort, recentItems, stations]);
     // Re-ask all three radio reads at once. They fail together (one server,

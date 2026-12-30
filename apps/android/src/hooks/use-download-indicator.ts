@@ -1,16 +1,10 @@
 import { MobileHomeItemType } from '@samo/core/mobile';
 
 import { type AndroidRecentContentSourceItem } from '../services/recent-content';
-import {
-    type DownloadProgressScope,
-    useDownloadProgress,
-} from '../state/download-progress';
+import { type DownloadProgressScope, useDownloadProgress } from '../state/download-progress';
 import { useDownloadsSelector } from '../state/downloads-state';
 import { type LibraryMediaType } from '../types/library-display';
-import {
-    getDownloadedCollectionKey,
-    getDownloadedTrackKey,
-} from '../utils/download-keys';
+import { getDownloadedCollectionKey, getDownloadedTrackKey } from '../utils/download-keys';
 import { DOWNLOAD_PROGRESS_START } from '../utils/download-progress';
 import { getLibraryMediaType } from '../utils/library-display';
 
@@ -43,15 +37,10 @@ const useDownloadIndicatorForKey = (
     key: string | null,
 ): DownloadIndicatorState => {
     const progress = useDownloadProgress(scope, key);
-    // The answer for this one item, not the Set it comes from: the Sets are new
-    // each time any song finishes, and every tile and row on screen asks this.
     const isDownloaded = useDownloadsSelector(
         (state) =>
             key !== null &&
-            (scope === 'track'
-                ? state.downloadedTrackKeys
-                : state.downloadedCollectionKeys
-            ).has(key),
+            (scope === 'track' ? state.isTrackDownloaded(key) : state.isCollectionDownloaded(key)),
     );
     // The opening sliver is a stand-in for entries the registry hasn't written
     // yet, so it must not displace a tick that is already earned — re-downloading

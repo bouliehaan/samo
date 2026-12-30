@@ -223,6 +223,11 @@ internal object SamoDownloads {
                 resourceUrl = sourceUrl,
             )
 
+        /** [toJson] as it stands in the registry file. Made once: a row never
+         *  changes, a change is another row, and the whole registry is written
+         *  out about every second for as long as a library is downloading. */
+        val saved: String by lazy(LazyThreadSafetyMode.PUBLICATION) { toJson().toString() }
+
         fun toJson(): JSONObject = JSONObject()
             .put("id", id)
             .put("trackId", trackId)
@@ -1097,7 +1102,7 @@ internal object SamoDownloads {
                     for (row in rows.values) {
                         if (!first) out.write(",")
                         first = false
-                        out.write(row.toJson().toString())
+                        out.write(row.saved)
                     }
                     out.write("]")
                     out.flush()

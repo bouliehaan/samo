@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useEffect } from 'react';
+import React, { createContext, useContext, useLayoutEffect } from 'react';
 import { StyleProp, Text, View, ViewStyle } from 'react-native';
 import Animated, {
+    cancelAnimation,
     Easing,
     type SharedValue,
     useAnimatedStyle,
@@ -28,9 +29,13 @@ const SKELETON_MIN_OPACITY = 0.35;
 const SKELETON_MAX_OPACITY = 0.6;
 const SKELETON_PULSE_MS = 900;
 
-const useSkeletonPulse = (): SharedValue<number> => {
+const useSkeletonPulse = (running = true): SharedValue<number> => {
     const opacity = useSharedValue(SKELETON_MIN_OPACITY);
-    useEffect(() => {
+    // A layout effect, because those are what a page put away while still loading
+    // has undone (see TabSceneContainer). Its pulse would go on without it, and
+    // draw the screen 60 times a second for blocks nobody can see.
+    useLayoutEffect(() => {
+        if (!running) return;
         opacity.value = withRepeat(
             withTiming(SKELETON_MAX_OPACITY, {
                 duration: SKELETON_PULSE_MS,
@@ -39,7 +44,8 @@ const useSkeletonPulse = (): SharedValue<number> => {
             -1,
             true,
         );
-    }, [opacity]);
+        return () => cancelAnimation(opacity);
+    }, [opacity, running]);
     return opacity;
 };
 
@@ -67,21 +73,7 @@ export const SkeletonBlock = ({
     borderRadius?: number;
 }) => {
     const shared = useContext(SkeletonPulseContext);
-    const own = useSharedValue(SKELETON_MIN_OPACITY);
-
-    useEffect(() => {
-        if (shared) {
-            return;
-        }
-        own.value = withRepeat(
-            withTiming(SKELETON_MAX_OPACITY, {
-                duration: SKELETON_PULSE_MS,
-                easing: Easing.inOut(Easing.ease),
-            }),
-            -1,
-            true,
-        );
-    }, [own, shared]);
+    const own = useSkeletonPulse(shared === null);
 
     const animatedStyle = useAnimatedStyle(() => ({
         opacity: (shared ?? own).value,

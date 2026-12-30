@@ -18,7 +18,7 @@ export type AndroidHomeContentState =
     | { status: 'idle' }
     | { status: 'loading' };
 
-const deepEqual = (a: unknown, b: unknown): boolean => {
+export const deepEqual = (a: unknown, b: unknown): boolean => {
     if (Object.is(a, b)) {
         return true;
     }

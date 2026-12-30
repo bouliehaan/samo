@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { canonicalArtworkKey } from '../utils/artwork-canonical';
 import { COVER_CACHE_WIDTH, withArtworkWidth } from '../utils/artwork-size';
 import { safeParseJson } from '../utils/json';
+import { createBreather, mapInSlices } from '../utils/time-slice';
 
 /**
  * Managed on-disk cover-art cache that WE own, so the user's size limit is real
@@ -20,7 +21,7 @@ import { safeParseJson } from '../utils/json';
 const ARTWORK_DIR = `${FileSystem.documentDirectory ?? ''}samo-artwork/`;
 const INDEX_FILE = `${ARTWORK_DIR}index.json`;
 const INDEX_TEMP_FILE = `${ARTWORK_DIR}index.json.tmp`;
-const PERSIST_DEBOUNCE_MS = 12_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
 /** See scheduleAccessPersist — lastAccess-only writes ride a far slower timer. */
 const ACCESS_PERSIST_DEBOUNCE_MS = 5 * 60_000;
 const PRUNE_DEBOUNCE_MS = 6_000;
@@ -37,7 +38,6 @@ export const DEFAULT_ARTWORK_CACHE_LIMIT_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
 interface ArtworkEntry {
     bytes: number;
     lastAccess: number;
-    url?: string;
     /**
      * The width this copy was kept at; absent for a cover as the server
      * stores it.
@@ -201,11 +201,27 @@ const hashUrl = (url: string): string => {
     return `${h1.toString(36)}${h2.toString(36)}`;
 };
 
-const ensureDir = async (): Promise<void> => {
-    const info = await FileSystem.getInfoAsync(ARTWORK_DIR);
-    if (!info.exists) {
-        await FileSystem.makeDirectoryAsync(ARTWORK_DIR, { intermediates: true });
-    }
+let dirReady: Promise<void> | null = null;
+
+/**
+ * Made once, and never asked about: `getInfoAsync` on a folder adds up the size
+ * of every file in it. Asked for each cover of a library warm, that was
+ * thousands of file lookups per cover, on the one thread every Expo call in the
+ * app takes its turn on.
+ */
+const ensureDir = (): Promise<void> => {
+    dirReady ??= FileSystem.makeDirectoryAsync(ARTWORK_DIR, { intermediates: true }).catch(
+        (error: unknown) => {
+            dirReady = null;
+            throw error;
+        },
+    );
+    return dirReady;
+};
+
+const deleteDir = async (): Promise<void> => {
+    dirReady = null;
+    await FileSystem.deleteAsync(ARTWORK_DIR, { idempotent: true });
 };
 
 const isPersistedIndex = (value: unknown): value is PersistedIndex => {
@@ -267,7 +283,6 @@ const loadIndex = async (): Promise<ArtworkIndex> => {
                     setIndexEntry(index, name, {
                         bytes: entry.bytes,
                         lastAccess: typeof entry.lastAccess === 'number' ? entry.lastAccess : 0,
-                        url: entry.url,
                         width: typeof entry.width === 'number' ? entry.width : undefined,
                     });
                 }
@@ -277,7 +292,7 @@ const loadIndex = async (): Promise<ArtworkIndex> => {
             // canonical lookups, so they'd peek-miss forever and waste disk.
             // Drop the directory once; the bulk prefetch re-warms everything
             // under stable keys on the next sync.
-            await FileSystem.deleteAsync(ARTWORK_DIR, { idempotent: true });
+            await deleteDir();
             await ensureDir();
         }
     } catch {
@@ -355,13 +370,18 @@ export const peekArtworkCopy = (
 
 const writeIndex = async (): Promise<void> => {
     try {
-        const index = await getIndex();
-        const entries = Object.fromEntries(index);
+        const breathe = createBreather();
+        const rows: string[] = [];
+        for (const [name, entry] of await getIndex()) {
+            const pause = breathe();
+            if (pause) await pause;
+            rows.push(`${JSON.stringify(name)}:${JSON.stringify(entry)}`);
+        }
         // Beside it, then renamed over it: an app killed mid-write must leave
         // the old index, not half of the new one.
         await FileSystem.writeAsStringAsync(
             INDEX_TEMP_FILE,
-            JSON.stringify({ entries, version: INDEX_VERSION }),
+            `{"entries":{${rows.join(',')}},"version":${INDEX_VERSION}}`,
         );
         await FileSystem.moveAsync({ from: INDEX_TEMP_FILE, to: INDEX_FILE });
     } catch {
@@ -480,7 +500,6 @@ const downloadArtwork = async (
         setIndexEntry(index, address.name, {
             bytes: info.size,
             lastAccess: Date.now(),
-            url: canonicalArtworkKey(address.url),
             width: address.width,
         });
         schedulePersist();
@@ -490,6 +509,8 @@ const downloadArtwork = async (
         notifyCoverListeners(coverListeners.get(address.name));
         return fileUri;
     } catch {
+        // Perhaps the folder is gone; make sure of it before the next one.
+        dirReady = null;
         return null;
     }
 };
@@ -583,9 +604,9 @@ export const prefetchArtworkUrls = async (
 ): Promise<void> => {
     const index = await getIndex();
     const seen = new Set<string>();
-    const queue = entries.filter((entry) => {
+    const queue = await mapInSlices(entries, (entry) => {
         if (!entry.uri || entry.uri.startsWith('file://')) {
-            return false;
+            return null;
         }
         // De-dup by cover so the same one asked for at different sizes, or
         // with different stream tokens, collapses to one download.
@@ -598,10 +619,10 @@ export const prefetchArtworkUrls = async (
             // for every one of thousands of covers.
             (kept !== undefined && kept.width === width)
         ) {
-            return false;
+            return null;
         }
         seen.add(name);
-        return true;
+        return entry;
     });
 
     let cursor = 0;
@@ -642,7 +663,7 @@ export const setArtworkCacheLimitBytes = (bytes: number): void => {
 /** Deletes every cached cover-art file and resets the index. */
 export const clearArtworkCache = async (): Promise<void> => {
     try {
-        await FileSystem.deleteAsync(ARTWORK_DIR, { idempotent: true });
+        await deleteDir();
     } catch {
         // ignore
     }

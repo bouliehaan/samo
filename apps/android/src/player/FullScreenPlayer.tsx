@@ -95,6 +95,8 @@ const MARQUEE_PIXELS_PER_SECOND = 28;
 /** Beat of stillness at the top of every cycle, so the start of the title is
  *  legible before anything moves. */
 const MARQUEE_DWELL_MS = 1600;
+/** Comfortably past the end of the player's closing animation. */
+const MARQUEE_PARK_MS = 1000;
 
 /**
  * Marquee (ticker) for single-line player text (title + subtitle lines) that
@@ -110,9 +112,12 @@ const MARQUEE_DWELL_MS = 1600;
  */
 const PlayerMarqueeText = memo(({
     children,
+    running,
     style,
 }: {
     children: string;
+    /** Whether the player is open. Closed it stays mounted, below the screen. */
+    running: boolean;
     style?: object | object[];
 }) => {
     const translateX = useRef(new Animated.Value(0)).current;
@@ -153,10 +158,24 @@ const PlayerMarqueeText = memo(({
     // views that mount later. Reading `loopDistance` from state (not a ref)
     // gives that for free — the value that mounts the copy is the value that
     // starts the loop, one commit later.
+    //
+    // Only while the player is open. Out of sight it used to scroll on, playing
+    // or paused, and every one of its frames redrew the page in front of it: a
+    // long title in the player and the phone drew 60 times a second for as long
+    // as the app was on screen, whatever else it was asked to do.
     useEffect(() => {
         if (loopDistance <= 0) {
+            // Without this a title that stops needing to scroll keeps the
+            // offset it died at and sits half off the edge of the screen.
+            translateX.setValue(0);
             return;
         }
+        if (!running) {
+            // Back to the start for the next opening, once nobody sees it jump.
+            const timer = setTimeout(() => translateX.setValue(0), MARQUEE_PARK_MS);
+            return () => clearTimeout(timer);
+        }
+        translateX.setValue(0);
         const anim = Animated.loop(
             Animated.sequence([
                 Animated.delay(MARQUEE_DWELL_MS),
@@ -176,13 +195,8 @@ const PlayerMarqueeText = memo(({
             ]),
         );
         anim.start();
-        return () => {
-            anim.stop();
-            // Park. Without this a title that stops needing to scroll keeps the
-            // offset it died at and sits half off the edge of the screen.
-            translateX.setValue(0);
-        };
-    }, [loopDistance, translateX]);
+        return () => anim.stop();
+    }, [loopDistance, running, translateX]);
 
     return (
         <View
@@ -795,11 +809,19 @@ export const FullScreenPlayer = memo(({
                         measure the SAME width, no layout event fires, and the
                         incoming track picks up the outgoing one's scroll
                         position mid-travel. */}
-                    <PlayerMarqueeText key={displayTitle} style={styles.fullPlayerTitle}>
+                    <PlayerMarqueeText
+                        key={displayTitle}
+                        running={visible}
+                        style={styles.fullPlayerTitle}
+                    >
                         {displayTitle}
                     </PlayerMarqueeText>
                     {display.lines.slice(1).map((line, index) => (
-                        <PlayerMarqueeText key={`${line}-${index}`} style={styles.fullPlayerSubtitle}>
+                        <PlayerMarqueeText
+                            key={`${line}-${index}`}
+                            running={visible}
+                            style={styles.fullPlayerSubtitle}
+                        >
                             {line}
                         </PlayerMarqueeText>
                     ))}
@@ -855,7 +877,10 @@ export const FullScreenPlayer = memo(({
                     durationMs={durationMs}
                     externalGestures={seekExternalGestures}
                     isLive={isLive}
-                    isPlaying={playbackState.status === 'playing'}
+                    // Closed, the bar moves with the once-a-second position
+                    // alone. Gliding along out of sight it had the phone draw
+                    // every frame for as long as music played.
+                    isPlaying={visible && playbackState.status === 'playing'}
                     onSeek={handleTimelineSeek}
                     restingPositionMs={activeItem ? undefined : positionMs}
                     segments={timelineSegments}

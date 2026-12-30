@@ -7,6 +7,8 @@ import { type AndroidHomeContentState } from './home-content';
 const mocks = vi.hoisted(() => ({
     auth: null as ReturnType<typeof testServerAuthentication> | null,
     build: vi.fn(),
+    heroes: vi.fn(),
+    offline: true,
     state: { status: 'idle' } as AndroidHomeContentState,
     syncStates: [] as CatalogSyncState[],
     writes: [] as AndroidHomeContentState[],
@@ -25,14 +27,14 @@ vi.mock('../state/app-navigation', () => ({
     },
 }));
 vi.mock('../state/app-session', () => ({ setRecentContentItems: vi.fn() }));
-vi.mock('../state/network-state', () => ({ isOfflineNow: () => true }));
+vi.mock('../state/network-state', () => ({ isOfflineNow: () => mocks.offline }));
 vi.mock('../state/samo-radio', () => ({ samoRadioReachFor: vi.fn(), setSamoRadioReach: vi.fn() }));
 vi.mock('./catalog/catalog-reads', () => ({ buildCatalogHomeContent: mocks.build }));
 vi.mock('./catalog/catalog-sync-state', () => ({ getCatalogSyncStates: () => mocks.syncStates }));
 vi.mock('./home-hero-visit', () => ({
     homeHeroAccountKey: (auth: ReturnType<typeof testServerAuthentication>) =>
         `${auth.serverId}:${auth.userId}`,
-    loadHomeHeroRecommendation: vi.fn(),
+    loadHomeHeroRecommendation: mocks.heroes,
 }));
 vi.mock('./samo-radio', () => ({ refreshSamoRadioDevices: vi.fn() }));
 vi.mock('../handlers/recents', () => ({ hydrateRecentContent: vi.fn() }));
@@ -59,10 +61,30 @@ beforeEach(() => {
     mocks.state = { status: 'idle' };
     mocks.syncStates = [];
     mocks.writes = [];
+    mocks.offline = true;
+    mocks.heroes.mockReset().mockResolvedValue([]);
     mocks.build.mockReset().mockResolvedValue(content);
 });
 
 describe('Home startup and account changes', () => {
+    it('reads Home again for new heroes, and leaves it alone when they are the same', async () => {
+        const { refreshHomeFromMirror, refreshHomeHeroes } = await import('./home-flow');
+        await refreshHomeFromMirror();
+        mocks.offline = false;
+        await refreshHomeHeroes();
+        expect(mocks.state.status).toBe('loaded');
+        const reads = mocks.build.mock.calls.length;
+        mocks.writes = [];
+
+        await refreshHomeHeroes();
+        expect(mocks.build).toHaveBeenCalledTimes(reads);
+        expect(mocks.writes).toEqual([]);
+
+        mocks.heroes.mockResolvedValue([{ id: 'album-1', title: 'New', type: 'album' }]);
+        await refreshHomeHeroes();
+        expect(mocks.build).toHaveBeenCalledTimes(reads + 1);
+    });
+
     it('keeps the first mirror paint usable while session validation reloads the same account', async () => {
         const { refreshHomeFromMirror, loadHomeForConnection } = await import('./home-flow');
         await refreshHomeFromMirror();

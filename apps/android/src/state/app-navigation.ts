@@ -151,16 +151,19 @@ export const appNavigationReducer = (
                 typeof action.value === 'function'
                     ? action.value(state.activeUtilityScreen)
                     : action.value;
-            return { ...state, activeUtilityScreen };
+            return activeUtilityScreen === state.activeUtilityScreen
+                ? state
+                : { ...state, activeUtilityScreen };
         }
-        case 'set-home-content':
-            return {
-                ...state,
-                homeContentState:
-                    typeof action.homeContentState === 'function'
-                        ? action.homeContentState(state.homeContentState)
-                        : action.homeContentState,
-            };
+        case 'set-home-content': {
+            const homeContentState =
+                typeof action.homeContentState === 'function'
+                    ? action.homeContentState(state.homeContentState)
+                    : action.homeContentState;
+            return homeContentState === state.homeContentState
+                ? state
+                : { ...state, homeContentState };
+        }
         case 'set-full-player-open':
             return { ...state, isFullPlayerOpen: action.isFullPlayerOpen };
         case 'set-search-overlay-open':

@@ -2,12 +2,10 @@ import { getMobileContentSource, MobileHomeItemType } from '@samo/core/mobile';
 import { type ServerAuthenticationResult } from '@samo/core/server';
 
 import { resolveSamoItemArtworkSourceForDisplay } from '../utils/samo-artwork-url';
-import {
-    prefetchArtworkUrls,
-    type ArtworkPrefetchEntry,
-} from './artwork-cache';
+import { prefetchArtworkUrls, type ArtworkPrefetchEntry } from './artwork-cache';
 import { getItemsByType } from './catalog/catalog-repository';
 import { isOfflineNow } from '../state/network-state';
+import { createBreather } from '../utils/time-slice';
 
 /**
  * Proactively caches the WHOLE library's cover art after a sync, so browsing
@@ -32,12 +30,6 @@ let cancelled = false;
 let nextRunId = 0;
 let activeRunId = 0;
 
-// Yield to the event loop every N resolutions so the URL-building loop over a
-// large library can't monopolize the JS thread between awaits.
-const RESOLVE_YIELD_EVERY = 250;
-const yieldToEventLoop = (): Promise<void> =>
-    new Promise((resolve) => setTimeout(resolve, 0));
-
 const collectArtwork = async (
     connection: ServerAuthenticationResult | null,
 ): Promise<ArtworkPrefetchEntry[]> => {
@@ -53,15 +45,13 @@ const collectArtwork = async (
 
     const entries: ArtworkPrefetchEntry[] = [];
     const seen = new Set<string>();
-    let resolved = 0;
+    const breathe = createBreather();
     const sourceId = getMobileContentSource(connection).id;
     for (const type of ART_BEARING_TYPES) {
         const items = await getItemsByType(sourceId, type);
         for (const item of items) {
-            resolved += 1;
-            if (resolved % RESOLVE_YIELD_EVERY === 0) {
-                await yieldToEventLoop();
-            }
+            const pause = breathe();
+            if (pause) await pause;
             const source = resolveSamoItemArtworkSourceForDisplay(
                 {
                     artworkImageId: item.artworkImageId,
@@ -125,7 +115,7 @@ export const prefetchCatalogArtwork = (
     // Identifies THIS run, so its own teardown cannot clear a newer run's latch
     // (the old walk finishes observing its cancellation after the new one has
     // already been installed).
-    const runId = nextRunId += 1;
+    const runId = (nextRunId += 1);
     const previous = inFlight;
     // Claimed before the run starts, not after. An async function runs
     // synchronously up to its first await, so with no previous run to wait on,
