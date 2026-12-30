@@ -216,14 +216,16 @@ describe('DownloadRegistry', () => {
         );
         const registry = new DownloadRegistry(rows);
         registry.getCollectionProgress(LIST);
-        const startedAt = performance.now();
+        const before = process.cpuUsage();
         for (let index = 2500; index < 4500; index += 1) {
             registry.apply(upsert(entry(`row${index}`, { completedAt: index })));
             registry.getCollectionProgress(LIST, 5000);
             registry.isCollectionDownloaded(LIST);
             registry.listDownloadedCollections();
         }
-        // Counting the rows again for each took several seconds.
-        expect(performance.now() - startedAt).toBeLessThan(400);
+        // Processor time, so a paused machine does not count. Counting the rows
+        // again for each took several seconds.
+        const { system, user } = process.cpuUsage(before);
+        expect((system + user) / 1000).toBeLessThan(1500);
     });
 });

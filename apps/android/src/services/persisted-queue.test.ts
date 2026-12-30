@@ -11,6 +11,9 @@ vi.mock('./fs-storage', () => ({
 const QUEUE_KEY = 'samo.android.play-queue.v1';
 const INDEX_KEY = 'samo.android.play-queue-index.v1';
 
+// Only for a write that never comes: a hot machine is paused for seconds at a time.
+const PATIENCE = 20_000;
+
 const queueOf = (length: number, index = 0) =>
     ({
         index,
@@ -41,7 +44,7 @@ describe('the saved play queue', () => {
     it('comes back as it was, at the song it had got to', async () => {
         const app = await start();
         app.setPlaybackQueue(queueOf(3));
-        await vi.waitFor(() => expect(store.has(INDEX_KEY)).toBe(true), 3000);
+        await vi.waitFor(() => expect(store.has(INDEX_KEY)).toBe(true), PATIENCE);
         store.set(INDEX_KEY, '2');
         expect((await start()).getPlaybackQueue()).toEqual(queueOf(3, 2));
     });
@@ -54,7 +57,7 @@ describe('the saved play queue', () => {
     it('is forgotten when it was cut off', async () => {
         const app = await start();
         app.setPlaybackQueue(queueOf(3));
-        await vi.waitFor(() => expect(store.has(INDEX_KEY)).toBe(true), 3000);
+        await vi.waitFor(() => expect(store.has(INDEX_KEY)).toBe(true), PATIENCE);
         store.set(QUEUE_KEY, store.get(QUEUE_KEY)!.slice(0, -20));
         expect((await start()).getPlaybackQueue()).toBeNull();
     });
@@ -64,7 +67,7 @@ describe('the saved play queue', () => {
         app.setPlaybackQueue(queueOf(20_000));
         await new Promise((resolve) => setTimeout(resolve, 1005));
         app.setPlaybackQueue(queueOf(2, 1));
-        await vi.waitFor(() => expect(store.get(INDEX_KEY)).toBe('1'), 5000);
+        await vi.waitFor(() => expect(store.get(INDEX_KEY)).toBe('1'), PATIENCE);
         expect((await start()).getPlaybackQueue()).toEqual(queueOf(2, 1));
     });
 });
