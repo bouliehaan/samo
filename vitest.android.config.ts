@@ -12,8 +12,6 @@ export default defineConfig({
         alias: [...samoCoreAliases],
     },
     test: {
-        // A first import on a slow, busy machine takes longer than the usual 5 s.
-        testTimeout: 30_000,
         environment: 'node',
         include: ['apps/android/src/**/*.test.ts'],
         server: {
@@ -21,5 +19,7 @@ export default defineConfig({
                 inline: ['@samo/core', /@samo\/core\/.*/],
             },
         },
+        // A first import on a slow, busy machine takes longer than the usual 5 s.
+        testTimeout: 30_000,
     },
 });
