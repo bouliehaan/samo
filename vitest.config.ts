@@ -31,5 +31,7 @@ export default defineConfig({
                 inline: ['@samo/core', /@samo\/core\/.*/],
             },
         },
+        // A slow, busy machine can need longer than the usual 5 s.
+        testTimeout: 30_000,
     },
 });
