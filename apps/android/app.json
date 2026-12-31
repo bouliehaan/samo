@@ -2,7 +2,7 @@
   "expo": {
     "name": "samo",
     "slug": "samo-android",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "orientation": "portrait",
     "icon": "../../assets/icons/final2-android-icon.png",
     "newArchEnabled": true,
