@@ -817,12 +817,6 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
 
                 rememberMusicPlaybackSession({ context: nextContext });
                 setTimestampStore(position ?? 0);
-
-                eventEmitter.emit('QUEUE_RESTORED', {
-                    data: items,
-                    index: index ?? 0,
-                    position: position ?? 0,
-                });
             },
             ...initialState,
             setCrossfadeDuration: (duration: number) => {

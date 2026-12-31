@@ -1,4 +1,4 @@
-import { LibraryItem, Song } from '/@/shared/types/domain-types';
+import { LibraryItem } from '/@/shared/types/domain-types';
 
 export type AutoDJQueueAddedEventPayload = {
     songCount: number;
@@ -19,7 +19,6 @@ export type EventMap = {
     PLAYLIST_MOVE_TO_TOP: PlaylistMoveEventPayload;
     PLAYLIST_MOVE_UP: PlaylistMoveEventPayload;
     PLAYLIST_REORDER: PlaylistReorderEventPayload;
-    QUEUE_RESTORED: QueueRestoredEventPayload;
     USER_FAVORITE: UserFavoriteEventPayload;
 };
 
@@ -68,12 +67,6 @@ export type PlaylistReorderEventPayload = {
     playlistId: string;
     sourceIds: string[];
     targetId: string;
-};
-
-export type QueueRestoredEventPayload = {
-    data: Song[];
-    index: number;
-    position: number;
 };
 
 export type UserFavoriteEventPayload = {
