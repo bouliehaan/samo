@@ -19,6 +19,7 @@ import {
     setCurrentPlayerData,
     setMpvInstance,
     setMpvState,
+    setPauseWanted,
     shutdownMpvInstance,
 } from './mpv-lifecycle';
 import {
@@ -158,6 +159,8 @@ ipcMain.handle('player-clean-up', async () => {
 });
 
 ipcMain.on('player-start', async () => {
+    setPauseWanted(false);
+
     try {
         await getMpvInstance()?.play();
     } catch (err) {
@@ -167,6 +170,8 @@ ipcMain.on('player-start', async () => {
 
 // Starts the player
 ipcMain.on('player-play', async () => {
+    setPauseWanted(false);
+
     try {
         await getMpvInstance()?.play();
     } catch (err) {
@@ -176,6 +181,8 @@ ipcMain.on('player-play', async () => {
 
 // Pauses the player
 ipcMain.on('player-pause', async () => {
+    setPauseWanted(true);
+
     try {
         await getMpvInstance()?.pause();
     } catch (err) {
@@ -234,6 +241,10 @@ type SetQueueArgs = [current?: string, next?: string, pause?: boolean, startAt?:
 ipcMain.on('player-set-queue', async (_event, ...args: SetQueueArgs) => {
     const [current, next, pause, startAt] = args;
 
+    if (pause !== undefined) {
+        setPauseWanted(pause);
+    }
+
     if (!current && !next) {
         try {
             await getMpvInstance()?.clearPlaylist();
@@ -256,13 +267,6 @@ ipcMain.on('player-set-queue', async (_event, ...args: SetQueueArgs) => {
             if (next) {
                 await getMpvInstance()?.load(next, 'append');
             }
-        }
-
-        if (pause) {
-            await getMpvInstance()?.pause();
-        } else if (pause === false) {
-            // Only force play if pause is explicitly false
-            await getMpvInstance()?.play();
         }
     } catch (err) {
         mpvLog({ action: `Failed to set play queue` }, err);

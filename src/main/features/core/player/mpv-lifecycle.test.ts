@@ -2,7 +2,7 @@ import type MpvAPI from 'node-mpv';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createMpv, loadFrom } from './mpv-lifecycle';
+import { createMpv, loadFrom, setPauseWanted } from './mpv-lifecycle';
 
 const { send } = vi.hoisted(() => ({ send: vi.fn() }));
 
@@ -30,6 +30,8 @@ const fakeMpv = (load = async () => {}) => {
             calls.push(`load ${url} ${mode}`);
             await load();
         },
+        pause: async () => void calls.push('pause'),
+        play: async () => void calls.push('play'),
         setProperty: async (name: string, value: string) => void calls.push(`${name}=${value}`),
     } as unknown as MpvAPI;
     return { calls, mpv };
@@ -54,6 +56,29 @@ describe('loadFrom', () => {
         });
         await expect(loadFrom(mpv, 'song', 45)).rejects.toThrow('unreachable');
         expect(calls.at(-1)).toBe('start=none');
+    });
+});
+
+describe('play and pause around a load', () => {
+    it('keeps a waiting song silent', async () => {
+        const { calls, mpv } = fakeMpv();
+        setPauseWanted(true);
+        await loadFrom(mpv, 'song');
+        expect(calls).toEqual(['pause', 'start=none', 'load song replace', 'pause']);
+    });
+
+    it('plays when play was pressed while the song was loading', async () => {
+        const { calls, mpv } = fakeMpv(async () => setPauseWanted(false));
+        setPauseWanted(true);
+        await loadFrom(mpv, 'song', 45);
+        expect(calls.at(-1)).toBe('play');
+    });
+
+    it('stays paused when pause was pressed while the song was loading', async () => {
+        const { calls, mpv } = fakeMpv(async () => setPauseWanted(true));
+        setPauseWanted(false);
+        await loadFrom(mpv, 'song');
+        expect(calls.at(-1)).toBe('pause');
     });
 });
 

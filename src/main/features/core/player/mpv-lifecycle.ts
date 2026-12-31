@@ -472,10 +472,22 @@ export const createMpv = async (data: {
 };
 
 /**
+ * Whether playback was last asked to pause or to play. A song can take seconds to open, and what
+ * is pressed meanwhile counts more than what was wanted when the load began.
+ */
+let pauseWanted: boolean | undefined;
+
+export const setPauseWanted = (pause: boolean) => {
+    pauseWanted = pause;
+};
+
+/**
  * Replaces what mpv plays with `url`, beginning at `startAt` seconds. mpv is told before the
  * load, not by a seek after it, so nothing is heard from the wrong place and a slow stream
  * can't outrun it. `start` applies to every file mpv opens, hence written for each load and
  * taken back once this one is open.
+ *
+ * A song that is to wait is paused before the load as well, or its first moment is heard.
  */
 export const loadFrom = async (
     mpv: MpvAPI | null,
@@ -484,6 +496,10 @@ export const loadFrom = async (
 ): Promise<void> => {
     if (!mpv) return;
 
+    if (pauseWanted) {
+        await mpv.pause();
+    }
+
     await mpv.setProperty('start', startAt > 0 ? String(startAt) : 'none');
     try {
         await mpv.load(url, 'replace');
@@ -491,6 +507,12 @@ export const loadFrom = async (
         if (startAt > 0) {
             await mpv.setProperty('start', 'none');
         }
+    }
+
+    if (pauseWanted) {
+        await mpv.pause();
+    } else if (pauseWanted === false) {
+        await mpv.play();
     }
 };
 
