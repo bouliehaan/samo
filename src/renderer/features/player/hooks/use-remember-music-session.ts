@@ -5,14 +5,15 @@ import { usePlaybackOwnerStore } from '/@/renderer/store/playback-owner.store';
 import {
     getQueue,
     subscribeCurrentTrack,
+    subscribePlayerStatus,
     usePlayerStoreBase,
 } from '/@/renderer/store/player.store';
-import { useTimestampStoreBase } from '/@/renderer/store/timestamp.store';
+import { subscribePlayerProgress, useTimestampStoreBase } from '/@/renderer/store/timestamp.store';
+import { PlayerStatus } from '/@/shared/types/types';
 
-// How often to persist the current timestamp into the last-music-session while music is
-// playing. Matches the long-form cadence — long enough to avoid IDB churn, short
-// enough that a hard quit doesn't lose more than a few seconds of resume position.
-const POSITION_FLUSH_INTERVAL_MS = 10_000;
+// How far the song may have moved from its saved position, in seconds. Nothing is saved on the
+// way out, so this is what a quit can lose. A seek is further than this and is saved at once.
+const POSITION_STEP_S = 2;
 
 /**
  * Keeps `last-playback-session-store.session` in sync with what's actually playing in the
@@ -25,7 +26,7 @@ const POSITION_FLUSH_INTERVAL_MS = 10_000;
  *   2. The active source flips to/away from `music` → flush on entry so radio→music
  *      handoffs don't strand a stale audiobook session as "the last thing you played".
  *      Also clear the queue when switching away from music.
- *   3. A 10s tick while music is the active source → flush the current timestamp.
+ *   3. The position has moved by `POSITION_STEP_S`, or the song is paused → save it.
  *
  * The hook is renderless and lives in the player tree alongside other always-on hooks.
  */
@@ -35,6 +36,8 @@ export const useRememberMusicSession = () => {
     const isMusicSourceRef = useRef(usePlaybackOwnerStore.getState().source === 'music');
 
     useEffect(() => {
+        let savedPosition = 0;
+
         const unsubSource = usePlaybackOwnerStore.subscribe((state, prev) => {
             const isMusic = state.source === 'music';
             const wasMusic = prev.source === 'music';
@@ -55,6 +58,7 @@ export const useRememberMusicSession = () => {
         const unsubTrack = subscribeCurrentTrack(({ song }) => {
             if (!isMusicSourceRef.current) return;
             if (!song?.id || !song?._serverId) return;
+            savedPosition = 0;
             const context = usePlayerStoreBase.getState().player.context;
             rememberMusicPlaybackSession({
                 context,
@@ -63,15 +67,23 @@ export const useRememberMusicSession = () => {
             });
         });
 
-        const interval = setInterval(() => {
+        const unsubProgress = subscribePlayerProgress(({ timestamp }) => {
             if (!isMusicSourceRef.current) return;
+            if (Math.abs(timestamp - savedPosition) < POSITION_STEP_S) return;
+            savedPosition = timestamp;
             writeSessionFromStore();
-        }, POSITION_FLUSH_INTERVAL_MS);
+        });
+
+        const unsubStatus = subscribePlayerStatus(({ status }) => {
+            if (!isMusicSourceRef.current || status !== PlayerStatus.PAUSED) return;
+            writeSessionFromStore();
+        });
 
         return () => {
             unsubSource();
             unsubTrack();
-            clearInterval(interval);
+            unsubProgress();
+            unsubStatus();
         };
     }, []);
 };

@@ -20,6 +20,7 @@ import {
     SONG_CONTEXT,
     useLastPlaybackSessionStore,
 } from '/@/renderer/store/last-playback-session.store';
+import { setMusicStartPosition } from '/@/renderer/store/music-start-position';
 import { usePlaybackOwnerStore } from '/@/renderer/store/playback-owner.store';
 import {
     getCurrentSong,
@@ -142,15 +143,19 @@ const restoreMusicSession = async (
     // (the partialize gate let it through). Trust the hydrated player context over the
     // session context because the session is only metadata and can lag behind by one write.
     if (queueAlreadyRestored && isStructuredMusicContext(restoredQueueContext)) {
-        claimMusicPlayback();
-        if (typeof session.position === 'number') {
-            setTimestamp(session.position);
-        }
-
         const song = getCurrentSong(player);
+        // The queue and the session are saved apart. A position only counts for the song it
+        // was saved with, never for the one the queue has moved on to since.
+        const isSavedSong = !session.songRef || session.songRef.songId === song?.id;
+        const position = isSavedSong ? (session.position ?? 0) : 0;
+
+        setMusicStartPosition(song?._uniqueId, position);
+        claimMusicPlayback();
+        setTimestamp(position);
+
         rememberMusicPlaybackSession({
             context: restoredQueueContext,
-            position: session.position,
+            position,
             songRef:
                 song?.id && song?._serverId
                     ? { serverId: song._serverId, songId: song.id }
@@ -177,11 +182,9 @@ const restoreMusicSession = async (
         // the meantime (e.g. user opened a podcast before this resolved).
         if (usePlaybackOwnerStore.getState().source) return true;
 
-        const position = session.position ?? 0;
         usePlayerStoreBase
             .getState()
-            .setQueue([song], 0, position, SONG_CONTEXT, /* autoPlay */ false);
-        setTimestamp(position);
+            .setQueue([song], 0, session.position ?? 0, SONG_CONTEXT, /* autoPlay */ false);
         return true;
     } catch {
         return false;

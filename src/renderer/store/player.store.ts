@@ -15,6 +15,7 @@ import {
     rememberMusicPlaybackSession,
     SONG_CONTEXT,
 } from '/@/renderer/store/last-playback-session.store';
+import { setMusicStartPosition } from '/@/renderer/store/music-start-position';
 import { usePlaybackOwnerStore } from '/@/renderer/store/playback-owner.store';
 import {
     computePlayerData,
@@ -540,6 +541,7 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                         if (queueIndex !== -1) {
                             state.player.index = queueIndex;
                             playIndex = queueIndex;
+                            setMusicStartPosition(undefined, 0);
                             setTimestampStore(0);
                         }
                     }
@@ -576,6 +578,7 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
 
                     playIndex = index;
                     state.player.index = index;
+                    setMusicStartPosition(undefined, 0);
                     setTimestampStore(0);
 
                     state.player.status = PlayerStatus.PLAYING;
@@ -796,6 +799,9 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                 const newItems = items.map(toQueueSong);
                 const newUniqueIds = newItems.map((item) => item._uniqueId);
 
+                // Before the song is there: the engine loads it as soon as it is.
+                setMusicStartPosition(newUniqueIds[index ?? 0], position ?? 0);
+
                 set((state) => {
                     newItems.forEach((item) => {
                         state.queue.songs[item._uniqueId] = item;
@@ -810,6 +816,7 @@ export const usePlayerStoreBase = createSubscribedTraditionalStore<PlayerState>(
                 });
 
                 rememberMusicPlaybackSession({ context: nextContext });
+                setTimestampStore(position ?? 0);
 
                 eventEmitter.emit('QUEUE_RESTORED', {
                     data: items,

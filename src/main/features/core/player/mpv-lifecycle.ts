@@ -402,6 +402,9 @@ export const createMpv = async (data: {
     // while mpv sits idle, so its value only describes playback once a file is in.
     let hasLoadedFile = false;
 
+    // Whether this mpv was ever given anything to play.
+    let hasBeenUsed = false;
+
     mpv.on('status', (status) => {
         if (status.property === 'playlist-pos') {
             // mpv uses playlist-pos = -1 when nothing is playing (ended, cleared, load failure, etc).
@@ -412,6 +415,7 @@ export const createMpv = async (data: {
             }
 
             hasLoadedFile = true;
+            hasBeenUsed = true;
 
             // In our 2-item queue model, playlist-pos should normally be 0.
             // When mpv auto-advances to the next track it becomes > 0 (typically 1).
@@ -450,6 +454,12 @@ export const createMpv = async (data: {
 
     // Automatically updates the play button when the player is stopped
     mpv.on('stopped', () => {
+        // A fresh mpv says it is idle too. Passed on, that paused the song just asked for and
+        // put a restored position back to 0.
+        if (!hasBeenUsed) {
+            return;
+        }
+
         getMainWindow()?.webContents.send('renderer-player-stop');
     });
 
@@ -459,6 +469,29 @@ export const createMpv = async (data: {
     });
 
     return mpv;
+};
+
+/**
+ * Replaces what mpv plays with `url`, beginning at `startAt` seconds. mpv is told before the
+ * load, not by a seek after it, so nothing is heard from the wrong place and a slow stream
+ * can't outrun it. `start` applies to every file mpv opens, hence written for each load and
+ * taken back once this one is open.
+ */
+export const loadFrom = async (
+    mpv: MpvAPI | null,
+    url: string,
+    startAt: number = 0,
+): Promise<void> => {
+    if (!mpv) return;
+
+    await mpv.setProperty('start', startAt > 0 ? String(startAt) : 'none');
+    try {
+        await mpv.load(url, 'replace');
+    } finally {
+        if (startAt > 0) {
+            await mpv.setProperty('start', 'none');
+        }
+    }
 };
 
 export const shutdownMpvInstance = async (
@@ -509,6 +542,10 @@ export const cleanupMpv = async (force = false) => {
     if (mpvState === MpvState.DONE && !force) {
         return;
     }
+
+    // mpv reports its own shutdown as "stopped", which puts the clock at 0. On the way out that
+    // would be saved as the place to resume from.
+    getMpvInstance()?.removeAllListeners('stopped');
 
     await runMpvLifecycle(async () => {
         await shutdownMpvInstance(getMpvInstance(), 'before app quit', { force });

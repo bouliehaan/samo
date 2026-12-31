@@ -15,6 +15,11 @@ import {
     usePlayerData,
     usePlayerMpvEngineState,
 } from '/@/renderer/store';
+import {
+    moveMusicStartPosition,
+    takeMusicStartPosition,
+} from '/@/renderer/store/music-start-position';
+import { getCurrentSong } from '/@/renderer/store/player.store';
 import { toast } from '/@/shared/components/toast/toast';
 import { QueueSong } from '/@/shared/types/domain-types';
 import { PlayerStatus } from '/@/shared/types/types';
@@ -186,6 +191,12 @@ export const MpvPlayer = () => {
                 mpvPlayer?.mute(muted);
             },
             onPlayerSeekToTimestamp: ({ timestamp }) => {
+                // Not loaded yet, so there is nothing to seek in: it begins there instead.
+                if (moveMusicStartPosition(getCurrentSong()?._uniqueId, timestamp)) {
+                    setTimestamp(timestamp);
+                    return;
+                }
+
                 mpvPlayer?.seekTo(timestamp);
             },
             onPlayerSpeed: ({ speed }) => {
@@ -249,6 +260,7 @@ export const MpvPlayer = () => {
                     currentUrl,
                     nextUrl,
                     statusRef.current !== PlayerStatus.PLAYING,
+                    takeMusicStartPosition(currentSongId),
                 );
                 return;
             }

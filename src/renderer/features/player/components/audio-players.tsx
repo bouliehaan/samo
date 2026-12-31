@@ -13,7 +13,6 @@ import { MediaSessionHook } from '/@/renderer/features/player/hooks/use-media-se
 import { MPRISHook } from '/@/renderer/features/player/hooks/use-mpris';
 import { PlaybackHotkeysHook } from '/@/renderer/features/player/hooks/use-playback-hotkeys';
 import { PowerSaveBlockerHook } from '/@/renderer/features/player/hooks/use-power-save-blocker';
-import { QueueRestoreTimestampHook } from '/@/renderer/features/player/hooks/use-queue-restore';
 import { RememberMusicSessionHook } from '/@/renderer/features/player/hooks/use-remember-music-session';
 import { RestoreLastPlaybackSessionHook } from '/@/renderer/features/player/hooks/use-restore-last-playback-session';
 import { ScrobbleHook } from '/@/renderer/features/player/hooks/use-scrobble';
@@ -62,7 +61,6 @@ export const AudioPlayers = () => {
             <AutoDJHook />
             <RememberMusicSessionHook />
             <RestoreLastPlaybackSessionHook />
-            <QueueRestoreTimestampHook />
             <UpdateCurrentSongHook />
             <RadioAudioInstanceHook />
             <RadioMetadataHook />

@@ -27,6 +27,11 @@ import {
     usePlayerStoreBase,
     usePlayerVolumeState,
 } from '/@/renderer/store';
+import {
+    moveMusicStartPosition,
+    takeMusicStartPosition,
+} from '/@/renderer/store/music-start-position';
+import { getCurrentSong } from '/@/renderer/store/player.store';
 import { toast } from '/@/shared/components/toast/toast';
 import { QueueSong } from '/@/shared/types/domain-types';
 import { CrossfadeStyle, PlayerStatus, PlayerStyle } from '/@/shared/types/types';
@@ -228,6 +233,12 @@ export function WebPlayer() {
                 setIsTransitioning(false);
 
                 const timestamp = properties.timestamp;
+
+                // Not loaded yet, so there is nothing to seek in: it begins there instead.
+                if (moveMusicStartPosition(getCurrentSong()?._uniqueId, timestamp)) {
+                    setTimestamp(timestamp);
+                    return;
+                }
 
                 // Reset transition state if seeking during a crossfade transition
                 if (isTransitioning && transitionType === PlayerStyle.CROSSFADE) {
@@ -446,6 +457,11 @@ export function WebPlayer() {
 
     const handlePlayer1Start = useCallback(
         async (player: ReactPlayer) => {
+            if (player1Url && num === 1) {
+                const startAt = takeMusicStartPosition(player1?._uniqueId);
+                if (startAt > 0) player.seekTo(startAt, 'seconds');
+            }
+
             if (!webAudio || player1Source) return;
             if (player1Url) {
                 // This should fire once, only if the source is real (meaning we
@@ -463,11 +479,16 @@ export function WebPlayer() {
                 setPlayer1Source(source);
             }
         },
-        [player1Source, player1Url, webAudio],
+        [num, player1, player1Source, player1Url, webAudio],
     );
 
     const handlePlayer2Start = useCallback(
         async (player: ReactPlayer) => {
+            if (player2Url && num === 2) {
+                const startAt = takeMusicStartPosition(player2?._uniqueId);
+                if (startAt > 0) player.seekTo(startAt, 'seconds');
+            }
+
             if (!webAudio || player2Source) return;
             if (player2Url) {
                 if (webAudio.context.state !== 'running') {
@@ -483,7 +504,7 @@ export function WebPlayer() {
                 setPlayer2Source(source);
             }
         },
-        [player2Source, player2Url, webAudio],
+        [num, player2, player2Source, player2Url, webAudio],
     );
 
     const handleOnErrorPause = useCallback(() => {

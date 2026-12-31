@@ -10,6 +10,7 @@ import {
     getMpvErrorCode,
     getMpvInstance,
     getMpvState,
+    loadFrom,
     mpvLog,
     type MpvPropertyValue,
     MpvState,
@@ -228,7 +229,11 @@ ipcMain.on('player-seek-to', async (_event, time: number) => {
 });
 
 // Sets the queue in position 0 and 1 to the given data. Used when manually starting a song or using the next/prev buttons
-ipcMain.on('player-set-queue', async (_event, current?: string, next?: string, pause?: boolean) => {
+type SetQueueArgs = [current?: string, next?: string, pause?: boolean, startAt?: number];
+
+ipcMain.on('player-set-queue', async (_event, ...args: SetQueueArgs) => {
+    const [current, next, pause, startAt] = args;
+
     if (!current && !next) {
         try {
             await getMpvInstance()?.clearPlaylist();
@@ -242,7 +247,7 @@ ipcMain.on('player-set-queue', async (_event, current?: string, next?: string, p
     try {
         if (current) {
             try {
-                await getMpvInstance()?.load(current, 'replace');
+                await loadFrom(getMpvInstance(), current, startAt);
             } catch (error) {
                 mpvLog({ action: `Failed to load current song` }, error);
                 throw error;

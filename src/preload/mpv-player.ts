@@ -64,8 +64,8 @@ const seekTo = (seconds: number) => {
     ipcRenderer.send('player-seek-to', seconds);
 };
 
-const setQueue = (current?: string, next?: string, pause?: boolean) => {
-    ipcRenderer.send('player-set-queue', current, next, pause);
+const setQueue = (current?: string, next?: string, pause?: boolean, startAt?: number) => {
+    ipcRenderer.send('player-set-queue', current, next, pause, startAt);
 };
 
 const setQueueNext = (url?: string) => {
